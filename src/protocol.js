@@ -1,0 +1,398 @@
+/**
+ * WSCALL binary protocol codec.
+ *
+ * Frame layout (big-endian):
+ * ┌──────────────────────────────────────────────────────────────────────┐
+ * │ 4 bytes frame_len (u32 BE) │ 1 byte msg_type │ 1 byte encryption │ payload │
+ * └──────────────────────────────────────────────────────────────────────┘
+ * frame_len = 2 + payload.length
+ *
+ * JSON body uses compact single-letter keys with a numeric `k` discriminator:
+ *   k=0 ApiRequest:  { k, i, r, p, a, m }
+ *   k=1 EventEmit:   { k, i, n, d, a, m, e, si? }
+ *   k=2 ApiResponse: { k, i, o, s, d, er?, m }
+ *   k=3 EventAck:    { k, i, o, rc, er? }
+ */
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+export const MessageType = Object.freeze({ Api: 0x00, Event: 0x01 });
+export const EncryptionKind = Object.freeze({ None: 0x00, ChaCha20: 0x01, Aes256: 0x02 });
+
+export const K_API_REQUEST = 0;
+export const K_EVENT_EMIT = 1;
+export const K_API_RESPONSE = 2;
+export const K_EVENT_ACK = 3;
+
+// ─── ECDH Constants ──────────────────────────────────────────────────────────
+
+/** Domain-separation tag for the ECDH session key KDF (must match the Rust side). */
+export const ECDH_DOMAIN_TAG = 'wscall-ecdh-v1';
+/** Byte length of an X25519 public key. */
+export const ECDH_KEY_LEN = 32;
+
+const MAX_FRAME_BYTES = 10 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES = MAX_FRAME_BYTES - 6;
+const NONCE_LEN = 12;
+
+// ─── Errors ───────────────────────────────────────────────────────────────────
+
+export class ProtocolError extends Error {
+  constructor(message, code = 'PROTOCOL_ERROR') {
+    super(message);
+    this.name = 'ProtocolError';
+    this.code = code;
+  }
+}
+
+// ─── Frame Codec ──────────────────────────────────────────────────────────────
+
+/**
+ * High-performance binary frame codec for the WSCALL protocol.
+ * Supports plaintext, ChaCha20-Poly1305, and AES-256-GCM encryption.
+ */
+export class FrameCodec {
+  #chacha20Key = null; // Uint8Array(32)
+  #aes256Key = null;   // CryptoKey (imported lazily)
+  #aes256RawKey = null; // Uint8Array(32) raw bytes for lazy import
+
+  constructor() {}
+
+  /** Configure ChaCha20-Poly1305 key (32 bytes). */
+  withChaCha20Key(key) {
+    if (!(key instanceof Uint8Array) || key.length !== 32) {
+      throw new ProtocolError('ChaCha20 key must be a 32-byte Uint8Array');
+    }
+    this.#chacha20Key = key;
+    return this;
+  }
+
+  /** Configure AES-256-GCM key (32 bytes). */
+  withAes256Key(key) {
+    if (!(key instanceof Uint8Array) || key.length !== 32) {
+      throw new ProtocolError('AES-256 key must be a 32-byte Uint8Array');
+    }
+    this.#aes256RawKey = key;
+    this.#aes256Key = null; // will be imported lazily
+    return this;
+  }
+
+  /** Lazily import AES key into Web Crypto. */
+  async #getAesKey() {
+    if (!this.#aes256Key && this.#aes256RawKey) {
+      this.#aes256Key = await crypto.subtle.importKey(
+        'raw', this.#aes256RawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']
+      );
+    }
+    return this.#aes256Key;
+  }
+
+  /**
+   * Encode a packet body object into a binary WSCALL frame.
+   * @param {object} body - Packet body (will be serialized with short keys)
+   * @param {number} encryption - EncryptionKind value
+   * @returns {Promise<Uint8Array>} Encoded binary frame
+   */
+  async encode(body, encryption = EncryptionKind.None) {
+    const messageType = messageTypeForBody(body);
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(body));
+
+    if (jsonBytes.length > MAX_PAYLOAD_BYTES) {
+      throw new ProtocolError(`Payload too large: ${jsonBytes.length} > ${MAX_PAYLOAD_BYTES}`);
+    }
+
+    let payload;
+    switch (encryption) {
+      case EncryptionKind.None:
+        payload = jsonBytes;
+        break;
+      case EncryptionKind.ChaCha20:
+        payload = this.#encryptChaCha20(jsonBytes);
+        break;
+      case EncryptionKind.Aes256:
+        payload = await this.#encryptAes256(jsonBytes);
+        break;
+      default:
+        throw new ProtocolError(`Unknown encryption kind: ${encryption}`);
+    }
+
+    if (payload.length > MAX_PAYLOAD_BYTES) {
+      throw new ProtocolError(`Encrypted payload too large: ${payload.length} > ${MAX_PAYLOAD_BYTES}`);
+    }
+
+    const frameLen = 2 + payload.length;
+    const frame = new Uint8Array(4 + frameLen);
+    const view = new DataView(frame.buffer);
+    view.setUint32(0, frameLen, false); // big-endian
+    frame[4] = messageType;
+    frame[5] = encryption;
+    frame.set(payload, 6);
+    return frame;
+  }
+
+  /**
+   * Decode a binary WSCALL frame into a packet body object.
+   * @param {Uint8Array|ArrayBuffer} data - Raw frame bytes
+   * @returns {Promise<{messageType: number, encryption: number, body: object}>}
+   */
+  async decode(data) {
+    const frame = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (frame.length < 6) {
+      throw new ProtocolError('Frame too short');
+    }
+
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    const declared = view.getUint32(0, false);
+    const actual = frame.length - 4;
+    if (declared !== actual) {
+      throw new ProtocolError(`Frame length mismatch: declared=${declared}, actual=${actual}`);
+    }
+
+    const payloadLen = actual - 2;
+    if (payloadLen > MAX_PAYLOAD_BYTES) {
+      throw new ProtocolError(`Payload too large: ${payloadLen} > ${MAX_PAYLOAD_BYTES}`);
+    }
+
+    const messageType = frame[4];
+    const encryption = frame[5];
+    const encryptedPayload = frame.subarray(6);
+
+    let jsonBytes;
+    switch (encryption) {
+      case EncryptionKind.None:
+        jsonBytes = encryptedPayload;
+        break;
+      case EncryptionKind.ChaCha20:
+        jsonBytes = this.#decryptChaCha20(encryptedPayload);
+        break;
+      case EncryptionKind.Aes256:
+        jsonBytes = await this.#decryptAes256(encryptedPayload);
+        break;
+      default:
+        throw new ProtocolError(`Unknown encryption kind: ${encryption}`);
+    }
+
+    const body = JSON.parse(new TextDecoder().decode(jsonBytes));
+    return { messageType, encryption, body };
+  }
+
+  // ─── ChaCha20-Poly1305 (uses @noble/ciphers) ──────────────────────────────
+
+  #encryptChaCha20(plaintext) {
+    if (!this.#chacha20Key) throw new ProtocolError('Missing ChaCha20 key');
+    const { chacha20poly1305 } = getCiphers();
+    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
+    const cipher = chacha20poly1305(this.#chacha20Key, nonce);
+    const ciphertext = cipher.encrypt(plaintext);
+    // nonce || ciphertext+tag
+    const result = new Uint8Array(NONCE_LEN + ciphertext.length);
+    result.set(nonce, 0);
+    result.set(ciphertext, NONCE_LEN);
+    return result;
+  }
+
+  #decryptChaCha20(payload) {
+    if (!this.#chacha20Key) throw new ProtocolError('Missing ChaCha20 key');
+    if (payload.length < NONCE_LEN) throw new ProtocolError('Encrypted payload too short for ChaCha20');
+    const { chacha20poly1305 } = getCiphers();
+    const nonce = payload.subarray(0, NONCE_LEN);
+    const ciphertext = payload.subarray(NONCE_LEN);
+    const cipher = chacha20poly1305(this.#chacha20Key, nonce);
+    return cipher.decrypt(ciphertext);
+  }
+
+  // ─── AES-256-GCM (uses Web Crypto API) ────────────────────────────────────
+
+  async #encryptAes256(plaintext) {
+    const key = await this.#getAesKey();
+    if (!key) throw new ProtocolError('Missing AES-256 key');
+    const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
+    const ciphertext = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plaintext)
+    );
+    const result = new Uint8Array(NONCE_LEN + ciphertext.length);
+    result.set(nonce, 0);
+    result.set(ciphertext, NONCE_LEN);
+    return result;
+  }
+
+  async #decryptAes256(payload) {
+    const key = await this.#getAesKey();
+    if (!key) throw new ProtocolError('Missing AES-256 key');
+    if (payload.length < NONCE_LEN) throw new ProtocolError('Encrypted payload too short for AES-256');
+    const nonce = payload.subarray(0, NONCE_LEN);
+    const ciphertext = payload.subarray(NONCE_LEN);
+    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ciphertext);
+    return new Uint8Array(plaintext);
+  }
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function messageTypeForBody(body) {
+  const k = body.k;
+  if (k === K_API_REQUEST || k === K_API_RESPONSE) return MessageType.Api;
+  if (k === K_EVENT_EMIT || k === K_EVENT_ACK) return MessageType.Event;
+  throw new ProtocolError(`Unknown packet kind: ${k}`);
+}
+
+// Lazy-load @noble/ciphers to keep it optional
+let _ciphers = null;
+function getCiphers() {
+  if (!_ciphers) {
+    try {
+      // Dynamic import won't work synchronously; use createRequire pattern
+      // In practice this is loaded at module init via the top-level import
+      _ciphers = globalThis.__wscall_ciphers;
+    } catch { /* ignore */ }
+  }
+  if (!_ciphers) {
+    throw new ProtocolError(
+      'ChaCha20-Poly1305 requires @noble/ciphers. Install it: npm i @noble/ciphers'
+    );
+  }
+  return _ciphers;
+}
+
+/**
+ * Initialize the cipher backend. Called automatically by WscallClient.
+ * @param {{ chacha20poly1305: Function }} ciphers
+ */
+export function initCiphers(ciphers) {
+  globalThis.__wscall_ciphers = ciphers;
+}
+
+// ─── Packet Builders ──────────────────────────────────────────────────────────
+
+/** Build an ApiRequest packet body. */
+export function buildApiRequest(requestId, route, params = {}, attachments = [], metadata = {}) {
+  return { k: K_API_REQUEST, i: requestId, r: route, p: params, a: attachments, m: metadata };
+}
+
+/** Build an EventEmit packet body. */
+export function buildEventEmit(eventId, name, data = {}, attachments = [], metadata = {}, expectAck = true, storageId = undefined) {
+  const body = { k: K_EVENT_EMIT, i: eventId, n: name, d: data, a: attachments, m: metadata, e: expectAck };
+  if (storageId !== undefined) body.si = storageId;
+  return body;
+}
+
+/** Build an EventAck packet body. */
+export function buildEventAck(eventId, ok = true, receipt = {}, error = undefined) {
+  const body = { k: K_EVENT_ACK, i: eventId, o: ok, rc: receipt };
+  if (error) body.er = error;
+  return body;
+}
+
+/**
+ * Create a file attachment object (Base64-encoded inline).
+ */
+export function createAttachment(id, name, contentType, data, encoding = 'base64') {
+  const size = typeof data === 'string'
+    ? Math.floor(data.length * 3 / 4) // approximate for base64
+    : data.length;
+  return { id, name, content_type: contentType, encoding, data, size };
+}
+
+/** Create a text attachment (auto Base64 encodes). */
+export function createTextAttachment(id, name, contentType, text) {
+  const data = typeof btoa === 'function'
+    ? btoa(text)
+    : Buffer.from(text, 'utf-8').toString('base64');
+  return { id, name, content_type: contentType, encoding: 'base64', data, size: new TextEncoder().encode(text).length };
+}
+
+/** Create a binary attachment from Uint8Array (auto Base64 encodes). */
+export function createBytesAttachment(id, name, contentType, bytes) {
+  const data = typeof btoa === 'function'
+    ? btoa(String.fromCharCode(...bytes))
+    : Buffer.from(bytes).toString('base64');
+  return { id, name, content_type: contentType, encoding: 'base64', data, size: bytes.length };
+}
+
+/** Returns a JSON reference object pointing to an attachment by id. */
+export function attachmentRef(id) {
+  return { $file: id };
+}
+
+// ─── ECDH Key Agreement ──────────────────────────────────────────────────────
+
+/**
+ * Lazy-loads the X25519 module from @noble/curves.
+ * Keeps the import optional so projects that only use PSK don't pay the cost.
+ */
+let _x25519 = null;
+async function getX25519() {
+  if (!_x25519) {
+    let mod;
+    try {
+      // In @noble/curves v1.x, x25519 is re-exported from the main entry.
+      mod = await import('@noble/curves');
+    } catch {
+      try {
+        // Fallback: import from the ed25519 submodule directly.
+        mod = await import('@noble/curves/ed25519.js');
+      } catch {
+        throw new ProtocolError(
+          'ECDH requires @noble/curves. Install it: npm i @noble/curves'
+        );
+      }
+    }
+    if (!mod.x25519) {
+      throw new ProtocolError(
+        'ECDH requires @noble/curves. Install it: npm i @noble/curves'
+      );
+    }
+    _x25519 = mod.x25519;
+  }
+  return _x25519;
+}
+
+/**
+ * Generates a random X25519 keypair for the ECDH handshake.
+ * @returns {Promise<{ privateKey: Uint8Array, publicKey: Uint8Array }>}
+ */
+export async function generateEcdhKeypair() {
+  const x25519 = await getX25519();
+  const privateKey = x25519.utils.randomPrivateKey();
+  const publicKey = x25519.getPublicKey(privateKey);
+  return { privateKey, publicKey };
+}
+
+/**
+ * Validates that `bytes` is exactly 32 bytes (a valid X25519 public key).
+ * @param {Uint8Array} bytes
+ * @returns {Uint8Array} the same bytes if valid
+ * @throws {ProtocolError} if the length is wrong
+ */
+export function parsePeerPublic(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (arr.length !== ECDH_KEY_LEN) {
+    throw new ProtocolError(
+      `Invalid ECDH public key: expected ${ECDH_KEY_LEN} bytes, got ${arr.length}`
+    );
+  }
+  return arr;
+}
+
+/**
+ * Derives a 32-byte ChaCha20-Poly1305 session key from an X25519 shared secret.
+ *
+ * Uses SHA-256(domain ‖ sharedSecret) for domain separation,
+ * matching the Rust implementation.
+ *
+ * @param {Uint8Array} privateKey - our X25519 private key
+ * @param {Uint8Array} peerPublicKey - peer's 32-byte public key
+ * @returns {Promise<Uint8Array>} 32-byte session key
+ */
+export async function deriveEcdhSessionKey(privateKey, peerPublicKey) {
+  const x25519 = await getX25519();
+  const sharedSecret = x25519.getSharedSecret(privateKey, peerPublicKey);
+
+  const domainBytes = new TextEncoder().encode(ECDH_DOMAIN_TAG);
+  const input = new Uint8Array(domainBytes.length + sharedSecret.length);
+  input.set(domainBytes, 0);
+  input.set(sharedSecret, domainBytes.length);
+
+  const hashBuffer = await crypto.subtle.digest('SHA-256', input);
+  return new Uint8Array(hashBuffer);
+}

@@ -1,0 +1,42 @@
+{
+  "name": "wscall-client",
+  "version": "0.1.0",
+  "description": "High-performance JavaScript client SDK for the WSCALL WebSocket RPC framework",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "demo": "node demo/demo.js",
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "websocket",
+    "rpc",
+    "wscall",
+    "binary-protocol",
+    "realtime",
+    "chacha20",
+    "aes-gcm"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^1.2.1",
+    "@noble/curves": "^1.6.0"
+  },
+  "peerDependencies": {
+    "ws": ">=8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "ws": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "ws": "^8.21.1"
+  }
+}

@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WSCALL JS Client - Browser Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'SF Mono', 'Fira Code', monospace; background: #1a1a2e; color: #e0e0e0; padding: 20px; }
+    h1 { color: #00d4aa; margin-bottom: 16px; font-size: 1.4em; }
+    .container { max-width: 900px; margin: 0 auto; }
+    .panel { background: #16213e; border: 1px solid #0f3460; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .panel h2 { color: #00d4aa; font-size: 1em; margin-bottom: 12px; }
+    button { background: #0f3460; color: #00d4aa; border: 1px solid #00d4aa; padding: 8px 16px; border-radius: 4px; cursor: pointer; font-family: inherit; margin: 4px; }
+    button:hover { background: #00d4aa; color: #1a1a2e; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    input, textarea { background: #0f3460; border: 1px solid #333; color: #e0e0e0; padding: 8px; border-radius: 4px; font-family: inherit; width: 100%; margin: 4px 0; }
+    #log { background: #0d1117; border: 1px solid #333; border-radius: 4px; padding: 12px; height: 400px; overflow-y: auto; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
+    .log-info { color: #58a6ff; }
+    .log-success { color: #3fb950; }
+    .log-error { color: #f85149; }
+    .log-event { color: #d2a8ff; }
+    .log-perf { color: #f0883e; }
+    .status { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
+    .status.connected { background: #3fb950; }
+    .status.disconnected { background: #f85149; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>⚡ WSCALL JS Client - Browser Demo</h1>
+
+    <div class="panel">
+      <h2><span id="statusDot" class="status disconnected"></span>Connection</h2>
+      <div class="row">
+        <input id="url" value="ws://127.0.0.1:9001/socket" style="flex:1" placeholder="WebSocket URL">
+        <button id="btnConnect" onclick="doConnect()">Connect</button>
+        <button id="btnDisconnect" onclick="doDisconnect()" disabled>Disconnect</button>
+      </div>
+      <div class="row">
+        <label style="font-size:12px">Encryption:</label>
+        <select id="encryption" style="background:#0f3460;color:#e0e0e0;border:1px solid #333;padding:4px;border-radius:4px">
+          <option value="chacha20" selected>ChaCha20-Poly1305</option>
+          <option value="none">None (plaintext)</option>
+        </select>
+        <span style="font-size:11px;color:#666">Key: 0x42×32 (matches demo_server)</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>API Calls</h2>
+      <div class="row">
+        <button onclick="doEcho()">system.echo</button>
+        <button onclick="doTypedEcho()">system.echo.typed</button>
+        <button onclick="doRegister()">user.register</button>
+        <button onclick="doFileInspect()">files.inspect</button>
+        <button onclick="doHistory()">chat.history</button>
+      </div>
+      <div class="row">
+        <button onclick="doConcurrent(50)">⚡ 50 Concurrent</button>
+        <button onclick="doConcurrent(100)">⚡ 100 Concurrent</button>
+        <button onclick="doConcurrent(500)">⚡ 500 Concurrent</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Events</h2>
+      <div class="row">
+        <input id="eventMsg" value="Hello from browser!" style="flex:1" placeholder="Chat message">
+        <button onclick="doSendEvent()">Send chat.message</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Log</h2>
+      <button onclick="clearLog()" style="margin-bottom:8px">Clear</button>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    // For browser demo, we import from source directly.
+    // In production, use a bundler (Vite/webpack) or CDN.
+    import { WscallClient, initCiphers, createTextAttachment, createBytesAttachment, attachmentRef } from '../src/index.js';
+
+    // Browser ChaCha20-Poly1305 implementation (bundled for demo)
+    // In production, use @noble/ciphers via a bundler
+    import { chacha20poly1305 } from 'https://esm.sh/@noble/ciphers@1.2.1/chacha';
+    initCiphers({ chacha20poly1305 });
+
+    const DEMO_KEY = new Uint8Array(32).fill(0x42);
+    let client = null;
+
+    // Expose to window for onclick handlers
+    window.doConnect = doConnect;
+    window.doDisconnect = doDisconnect;
+    window.doEcho = doEcho;
+    window.doTypedEcho = doTypedEcho;
+    window.doRegister = doRegister;
+    window.doFileInspect = doFileInspect;
+    window.doHistory = doHistory;
+    window.doConcurrent = doConcurrent;
+    window.doSendEvent = doSendEvent;
+    window.clearLog = clearLog;
+
+    function log(msg, cls = 'log-info') {
+      const el = document.getElementById('log');
+      const time = new Date().toLocaleTimeString();
+      el.innerHTML += `<span class="${cls}">[${time}] ${escapeHtml(msg)}</span>\n`;
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+
+    function clearLog() { document.getElementById('log').innerHTML = ''; }
+
+    function setConnected(connected) {
+      document.getElementById('statusDot').className = `status ${connected ? 'connected' : 'disconnected'}`;
+      document.getElementById('btnConnect').disabled = connected;
+      document.getElementById('btnDisconnect').disabled = !connected;
+    }
+
+    async function doConnect() {
+      const url = document.getElementById('url').value;
+      const enc = document.getElementById('encryption').value;
+      try {
+        log(`Connecting to ${url} (${enc})...`);
+        if (enc === 'chacha20') {
+          client = await WscallClient.connectWithChaCha20(url, DEMO_KEY, { metadata: { client_name: 'browser-demo' } });
+        } else {
+          client = await WscallClient.connect(url, { metadata: { client_name: 'browser-demo' } });
+        }
+
+        client.onConnected(({ url }) => { log(`Connected: ${url}`, 'log-success'); setConnected(true); });
+        client.onDisconnected(({ reason, willReconnect }) => {
+          log(`Disconnected: ${reason} (reconnect=${willReconnect})`, 'log-error');
+          setConnected(false);
+        });
+        client.onEvent('chat.message', (event) => {
+          log(`[chat.message] ${JSON.stringify(event.data)}`, 'log-event');
+          return { seen: true, event_id: event.eventId };
+        });
+        client.onEvent('system.notice', (event) => {
+          log(`[system.notice] ${JSON.stringify(event.data)}`, 'log-event');
+          return { received: true };
+        });
+
+        setConnected(true);
+        log('Connected successfully!', 'log-success');
+      } catch (err) {
+        log(`Connection failed: ${err.message}`, 'log-error');
+      }
+    }
+
+    function doDisconnect() {
+      if (client) { client.close(); client = null; setConnected(false); log('Disconnected by user'); }
+    }
+
+    async function doEcho() {
+      try {
+        const res = await client.call('system.echo', {
+          message: 'Hello from browser!',
+          sample_file: attachmentRef('note-1'),
+        }, [createTextAttachment('note-1', 'hello.txt', 'text/plain', 'browser attachment')]);
+        log(`echo: ${JSON.stringify(res)}`, 'log-success');
+      } catch (err) { log(`echo failed: ${err.message}`, 'log-error'); }
+    }
+
+    async function doTypedEcho() {
+      try {
+        const res = await client.call('system.echo.typed', { message: 'Typed echo from browser' });
+        log(`typed echo: ${JSON.stringify(res)}`, 'log-success');
+      } catch (err) { log(`typed echo failed: ${err.message}`, 'log-error'); }
+    }
+
+    async function doRegister() {
+      try {
+        const res = await client.call('user.register', {
+          display_name: 'Browser User', username: 'browserUsr01',
+          email: 'browser@example.com', age: 30, login_count: 1,
+        });
+        log(`register: ${JSON.stringify(res)}`, 'log-success');
+      } catch (err) { log(`register failed: ${err.message}`, 'log-error'); }
+    }
+
+    async function doFileInspect() {
+      try {
+        const res = await client.call('files.inspect', { avatar: attachmentRef('av-1') }, [
+          createBytesAttachment('av-1', 'avatar.bin', 'application/octet-stream', new Uint8Array([1,2,3,4])),
+        ]);
+        log(`inspect: ${JSON.stringify(res)}`, 'log-success');
+      } catch (err) { log(`inspect failed: ${err.message}`, 'log-error'); }
+    }
+
+    async function doHistory() {
+      try {
+        const res = await client.call('chat.history', {});
+        log(`history: ${JSON.stringify(res)}`, 'log-success');
+      } catch (err) { log(`history failed: ${err.message}`, 'log-error'); }
+    }
+
+    async function doConcurrent(n) {
+      try {
+        log(`Sending ${n} concurrent requests...`, 'log-perf');
+        const start = performance.now();
+        const promises = Array.from({ length: n }, (_, i) => client.call('system.echo', { message: `perf-${i}` }));
+        await Promise.all(promises);
+        const elapsed = (performance.now() - start).toFixed(2);
+        log(`⚡ ${n} requests in ${elapsed}ms (${(n / elapsed * 1000).toFixed(0)} req/s)`, 'log-perf');
+      } catch (err) { log(`concurrent failed: ${err.message}`, 'log-error'); }
+    }
+
+    async function doSendEvent() {
+      try {
+        const msg = document.getElementById('eventMsg').value;
+        const ack = await client.sendEvent('chat.message', { message: msg });
+        log(`event ACK: ${JSON.stringify(ack)}`, 'log-success');
+      } catch (err) { log(`event failed: ${err.message}`, 'log-error'); }
+    }
+  </script>
+</body>
+</html>

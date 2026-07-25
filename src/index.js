@@ -1,0 +1,49 @@
+/**
+ * wscall-client - High-performance JavaScript client SDK for the WSCALL framework.
+ *
+ * @example
+ * ```js
+ * import { WscallClient, createTextAttachment, attachmentRef } from 'wscall-client';
+ *
+ * const client = await WscallClient.connect('ws://127.0.0.1:9001/socket');
+ *
+ * // Make an API call
+ * const result = await client.call('system.echo', { message: 'hello' });
+ *
+ * // Listen for server events
+ * client.onEvent('chat.message', (event) => {
+ *   console.log('New message:', event.data);
+ *   return { received: true };
+ * });
+ *
+ * // Send an event
+ * const ack = await client.sendEvent('chat.message', { message: 'hi!' });
+ *
+ * client.close();
+ * ```
+ */
+
+export { WscallClient, ClientError } from './client.js';
+export {
+  FrameCodec,
+  ProtocolError,
+  MessageType,
+  EncryptionKind,
+  K_API_REQUEST,
+  K_EVENT_EMIT,
+  K_API_RESPONSE,
+  K_EVENT_ACK,
+  ECDH_DOMAIN_TAG,
+  ECDH_KEY_LEN,
+  buildApiRequest,
+  buildEventEmit,
+  buildEventAck,
+  createAttachment,
+  createTextAttachment,
+  createBytesAttachment,
+  attachmentRef,
+  initCiphers,
+  generateEcdhKeypair,
+  parsePeerPublic,
+  deriveEcdhSessionKey,
+} from './protocol.js';
