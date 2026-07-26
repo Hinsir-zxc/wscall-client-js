@@ -1,5 +1,5 @@
 /**
- * WSCALL binary protocol codec.
+ * WSCALL binary protocol codec (protocol v2).
  *
  * Frame layout (big-endian):
  * ┌──────────────────────────────────────────────────────────────────────┐
@@ -7,9 +7,17 @@
  * └──────────────────────────────────────────────────────────────────────┘
  * frame_len = 2 + payload.length
  *
+ * Protocol v2 composite payload (after decryption):
+ * ┌──────────────────────────────────────────────────────────────────────┐
+ * │ 4 bytes meta_len (u32 BE) │ JSON_bytes │ 1 byte att_count │ [att sections] │
+ * └──────────────────────────────────────────────────────────────────────┘
+ *
+ * Each attachment binary section:
+ * │ id_len:u8 │ id │ name_len:u8 │ name │ ct_len:u8 │ content_type │ data_len:u32(be) │ raw_data │
+ *
  * JSON body uses compact single-letter keys with a numeric `k` discriminator:
- *   k=0 ApiRequest:  { k, i, r, p, a, m }
- *   k=1 EventEmit:   { k, i, n, d, a, m, e, si? }
+ *   k=0 ApiRequest:  { k, i, r, p, m }
+ *   k=1 EventEmit:   { k, i, n, d, m, e }
  *   k=2 ApiResponse: { k, i, o, s, d, er?, m }
  *   k=3 EventAck:    { k, i, o, rc, er? }
  */
@@ -31,9 +39,10 @@ export const ECDH_DOMAIN_TAG = 'wscall-ecdh-v1';
 /** Byte length of an X25519 public key. */
 export const ECDH_KEY_LEN = 32;
 
-const MAX_FRAME_BYTES = 10 * 1024 * 1024;
-const MAX_PAYLOAD_BYTES = MAX_FRAME_BYTES - 6;
 const NONCE_LEN = 12;
+
+/** Default maximum frame size: 100 MiB (configurable). */
+export const DEFAULT_MAX_FRAME_BYTES = 100 * 1024 * 1024;
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -55,6 +64,7 @@ export class FrameCodec {
   #chacha20Key = null; // Uint8Array(32)
   #aes256Key = null;   // CryptoKey (imported lazily)
   #aes256RawKey = null; // Uint8Array(32) raw bytes for lazy import
+  #maxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
 
   constructor() {}
 
@@ -77,6 +87,12 @@ export class FrameCodec {
     return this;
   }
 
+  /** Set maximum frame size. */
+  withMaxFrameBytes(max) {
+    this.#maxFrameBytes = max;
+    return this;
+  }
+
   /** Lazily import AES key into Web Crypto. */
   async #getAesKey() {
     if (!this.#aes256Key && this.#aes256RawKey) {
@@ -88,36 +104,58 @@ export class FrameCodec {
   }
 
   /**
-   * Encode a packet body object into a binary WSCALL frame.
+   * Encode a packet body object into a binary WSCALL frame (protocol v2).
+   * Attachments in body.a are extracted and encoded as raw binary sections.
    * @param {object} body - Packet body (will be serialized with short keys)
    * @param {number} encryption - EncryptionKind value
    * @returns {Promise<Uint8Array>} Encoded binary frame
    */
   async encode(body, encryption = EncryptionKind.None) {
     const messageType = messageTypeForBody(body);
-    const jsonBytes = new TextEncoder().encode(JSON.stringify(body));
+    const maxPayload = this.#maxFrameBytes - 6;
 
-    if (jsonBytes.length > MAX_PAYLOAD_BYTES) {
-      throw new ProtocolError(`Payload too large: ${jsonBytes.length} > ${MAX_PAYLOAD_BYTES}`);
+    // Extract attachments and remove from JSON serialization.
+    const attachments = body.a || [];
+    const jsonBody = { ...body };
+    delete jsonBody.a;
+
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonBody));
+
+    // Build composite payload: meta_len:u32 | JSON | att_count:u8 | [att sections]
+    const attSections = attachments.map(att => encodeAttachmentWire(att));
+    const attTotalSize = attSections.reduce((sum, s) => sum + s.length, 0);
+    const composite = new Uint8Array(4 + jsonBytes.length + 1 + attTotalSize);
+    const cView = new DataView(composite.buffer);
+    cView.setUint32(0, jsonBytes.length, false);
+    composite.set(jsonBytes, 4);
+    composite[4 + jsonBytes.length] = attachments.length;
+    let offset = 4 + jsonBytes.length + 1;
+    for (const section of attSections) {
+      composite.set(section, offset);
+      offset += section.length;
+    }
+
+    if (composite.length > maxPayload) {
+      throw new ProtocolError(`Payload too large: ${composite.length} > ${maxPayload}`);
     }
 
     let payload;
     switch (encryption) {
       case EncryptionKind.None:
-        payload = jsonBytes;
+        payload = composite;
         break;
       case EncryptionKind.ChaCha20:
-        payload = this.#encryptChaCha20(jsonBytes);
+        payload = this.#encryptChaCha20(composite);
         break;
       case EncryptionKind.Aes256:
-        payload = await this.#encryptAes256(jsonBytes);
+        payload = await this.#encryptAes256(composite);
         break;
       default:
         throw new ProtocolError(`Unknown encryption kind: ${encryption}`);
     }
 
-    if (payload.length > MAX_PAYLOAD_BYTES) {
-      throw new ProtocolError(`Encrypted payload too large: ${payload.length} > ${MAX_PAYLOAD_BYTES}`);
+    if (payload.length > maxPayload) {
+      throw new ProtocolError(`Encrypted payload too large: ${payload.length} > ${maxPayload}`);
     }
 
     const frameLen = 2 + payload.length;
@@ -131,7 +169,8 @@ export class FrameCodec {
   }
 
   /**
-   * Decode a binary WSCALL frame into a packet body object.
+   * Decode a binary WSCALL frame into a packet body object (protocol v2).
+   * Attachments are parsed from binary sections and injected as body.a.
    * @param {Uint8Array|ArrayBuffer} data - Raw frame bytes
    * @returns {Promise<{messageType: number, encryption: number, body: object}>}
    */
@@ -148,31 +187,55 @@ export class FrameCodec {
       throw new ProtocolError(`Frame length mismatch: declared=${declared}, actual=${actual}`);
     }
 
-    const payloadLen = actual - 2;
-    if (payloadLen > MAX_PAYLOAD_BYTES) {
-      throw new ProtocolError(`Payload too large: ${payloadLen} > ${MAX_PAYLOAD_BYTES}`);
+    if (frame.length > this.#maxFrameBytes) {
+      throw new ProtocolError(`Frame too large: ${frame.length} > ${this.#maxFrameBytes}`);
     }
 
     const messageType = frame[4];
     const encryption = frame[5];
     const encryptedPayload = frame.subarray(6);
 
-    let jsonBytes;
+    let composite;
     switch (encryption) {
       case EncryptionKind.None:
-        jsonBytes = encryptedPayload;
+        composite = encryptedPayload;
         break;
       case EncryptionKind.ChaCha20:
-        jsonBytes = this.#decryptChaCha20(encryptedPayload);
+        composite = this.#decryptChaCha20(encryptedPayload);
         break;
       case EncryptionKind.Aes256:
-        jsonBytes = await this.#decryptAes256(encryptedPayload);
+        composite = await this.#decryptAes256(encryptedPayload);
         break;
       default:
         throw new ProtocolError(`Unknown encryption kind: ${encryption}`);
     }
 
+    // Parse composite: meta_len:u32 | JSON | att_count:u8 | [att sections]
+    if (composite.length < 5) {
+      throw new ProtocolError('Composite payload too short');
+    }
+    const cView = new DataView(composite.buffer, composite.byteOffset, composite.byteLength);
+    const metaLen = cView.getUint32(0, false);
+    if (composite.length < 4 + metaLen + 1) {
+      throw new ProtocolError('Composite payload truncated');
+    }
+    const jsonBytes = composite.subarray(4, 4 + metaLen);
+    const attCount = composite[4 + metaLen];
+    let attOffset = 4 + metaLen + 1;
+
     const body = JSON.parse(new TextDecoder().decode(jsonBytes));
+
+    // Parse binary attachment sections.
+    const attachments = [];
+    for (let i = 0; i < attCount; i++) {
+      const [att, newOffset] = decodeAttachmentWire(composite, attOffset);
+      attachments.push(att);
+      attOffset = newOffset;
+    }
+    if (attachments.length > 0) {
+      body.a = attachments;
+    }
+
     return { messageType, encryption, body };
   }
 
@@ -236,6 +299,57 @@ function messageTypeForBody(body) {
   throw new ProtocolError(`Unknown packet kind: ${k}`);
 }
 
+// ─── Attachment Wire Encoding ───────────────────────────────────────────────
+
+/**
+ * Encode a single attachment into its binary wire section.
+ * Layout: id_len:u8 | id | name_len:u8 | name | ct_len:u8 | content_type | data_len:u32(be) | raw_data
+ */
+function encodeAttachmentWire(att) {
+  const enc = new TextEncoder();
+  const idBytes = enc.encode(att.id);
+  const nameBytes = enc.encode(att.name);
+  const ctBytes = enc.encode(att.content_type);
+  const data = att.data instanceof Uint8Array ? att.data : new Uint8Array(att.data);
+  const total = 1 + idBytes.length + 1 + nameBytes.length + 1 + ctBytes.length + 4 + data.length;
+  const buf = new Uint8Array(total);
+  const view = new DataView(buf.buffer);
+  let pos = 0;
+  buf[pos++] = idBytes.length;
+  buf.set(idBytes, pos); pos += idBytes.length;
+  buf[pos++] = nameBytes.length;
+  buf.set(nameBytes, pos); pos += nameBytes.length;
+  buf[pos++] = ctBytes.length;
+  buf.set(ctBytes, pos); pos += ctBytes.length;
+  view.setUint32(pos, data.length, false); pos += 4;
+  buf.set(data, pos);
+  return buf;
+}
+
+/**
+ * Decode a single attachment binary section from a composite buffer.
+ * @returns {[object, number]} [attachment, newOffset]
+ */
+function decodeAttachmentWire(buf, offset) {
+  const dec = new TextDecoder();
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let pos = offset;
+
+  const idLen = buf[pos++];
+  const id = dec.decode(buf.subarray(pos, pos + idLen)); pos += idLen;
+
+  const nameLen = buf[pos++];
+  const name = dec.decode(buf.subarray(pos, pos + nameLen)); pos += nameLen;
+
+  const ctLen = buf[pos++];
+  const content_type = dec.decode(buf.subarray(pos, pos + ctLen)); pos += ctLen;
+
+  const dataLen = view.getUint32(pos, false); pos += 4;
+  const data = buf.slice(pos, pos + dataLen); pos += dataLen;
+
+  return [{ id, name, content_type, data }, pos];
+}
+
 // Lazy-load @noble/ciphers to keep it optional
 let _ciphers = null;
 function getCiphers() {
@@ -266,13 +380,17 @@ export function initCiphers(ciphers) {
 
 /** Build an ApiRequest packet body. */
 export function buildApiRequest(requestId, route, params = {}, attachments = [], metadata = {}) {
-  return { k: K_API_REQUEST, i: requestId, r: route, p: params, a: attachments, m: metadata };
+  const body = { k: K_API_REQUEST, i: requestId, r: route, p: params };
+  if (metadata && Object.keys(metadata).length > 0) body.m = metadata;
+  if (attachments.length > 0) body.a = attachments;
+  return body;
 }
 
 /** Build an EventEmit packet body. */
-export function buildEventEmit(eventId, name, data = {}, attachments = [], metadata = {}, expectAck = true, storageId = undefined) {
-  const body = { k: K_EVENT_EMIT, i: eventId, n: name, d: data, a: attachments, m: metadata, e: expectAck };
-  if (storageId !== undefined) body.si = storageId;
+export function buildEventEmit(eventId, name, data = {}, attachments = [], metadata = {}, expectAck = true) {
+  const body = { k: K_EVENT_EMIT, i: eventId, n: name, d: data, e: expectAck };
+  if (metadata && Object.keys(metadata).length > 0) body.m = metadata;
+  if (attachments.length > 0) body.a = attachments;
   return body;
 }
 
@@ -284,29 +402,24 @@ export function buildEventAck(eventId, ok = true, receipt = {}, error = undefine
 }
 
 /**
- * Create a file attachment object (Base64-encoded inline).
+ * Create a file attachment object (raw binary, protocol v2).
+ * @param {string} id - Attachment identifier
+ * @param {string} name - File name
+ * @param {string} contentType - MIME type
+ * @param {Uint8Array} data - Raw file bytes
  */
-export function createAttachment(id, name, contentType, data, encoding = 'base64') {
-  const size = typeof data === 'string'
-    ? Math.floor(data.length * 3 / 4) // approximate for base64
-    : data.length;
-  return { id, name, content_type: contentType, encoding, data, size };
+export function createAttachment(id, name, contentType, data) {
+  return { id, name, content_type: contentType, data: data instanceof Uint8Array ? data : new Uint8Array(data) };
 }
 
-/** Create a text attachment (auto Base64 encodes). */
+/** Create a text attachment (encodes string to UTF-8 bytes). */
 export function createTextAttachment(id, name, contentType, text) {
-  const data = typeof btoa === 'function'
-    ? btoa(text)
-    : Buffer.from(text, 'utf-8').toString('base64');
-  return { id, name, content_type: contentType, encoding: 'base64', data, size: new TextEncoder().encode(text).length };
+  return { id, name, content_type: contentType, data: new TextEncoder().encode(text) };
 }
 
-/** Create a binary attachment from Uint8Array (auto Base64 encodes). */
+/** Create a binary attachment from Uint8Array (stored as-is, no Base64). */
 export function createBytesAttachment(id, name, contentType, bytes) {
-  const data = typeof btoa === 'function'
-    ? btoa(String.fromCharCode(...bytes))
-    : Buffer.from(bytes).toString('base64');
-  return { id, name, content_type: contentType, encoding: 'base64', data, size: bytes.length };
+  return { id, name, content_type: contentType, data: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) };
 }
 
 /** Returns a JSON reference object pointing to an attachment by id. */

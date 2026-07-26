@@ -674,7 +674,7 @@ export class WscallClient {
   }
 
   async #handleEventEmit(body) {
-    const { i: eventId, n: name, d: data, a: attachments, m: metadata, e: expectAck, si: storageId } = body;
+    const { i: eventId, n: name, d: data, a: attachments, m: metadata, e: expectAck } = body;
 
     const event = {
       eventId,
@@ -682,7 +682,6 @@ export class WscallClient {
       data,
       attachments: attachments || [],
       metadata: metadata || {},
-      storageId: storageId ?? null,
     };
 
     // Dispatch to all handlers concurrently

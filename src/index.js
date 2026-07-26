@@ -29,6 +29,7 @@ export {
   ProtocolError,
   MessageType,
   EncryptionKind,
+  DEFAULT_MAX_FRAME_BYTES,
   K_API_REQUEST,
   K_EVENT_EMIT,
   K_API_RESPONSE,
