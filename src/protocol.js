@@ -44,6 +44,12 @@ const NONCE_LEN = 12;
 /** Default maximum frame size: 100 MiB (configurable). */
 export const DEFAULT_MAX_FRAME_BYTES = 100 * 1024 * 1024;
 
+// Shared, stateless UTF-8 codecs. TextEncoder/TextDecoder are reusable, so
+// hoisting them to module scope avoids re-instantiating them on every frame
+// and attachment (which previously added GC pressure on hot paths).
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
 export class ProtocolError extends Error {
@@ -119,11 +125,36 @@ export class FrameCodec {
     const jsonBody = { ...body };
     delete jsonBody.a;
 
-    const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonBody));
-
-    // Build composite payload: meta_len:u32 | JSON | att_count:u8 | [att sections]
+    const jsonBytes = TEXT_ENCODER.encode(JSON.stringify(jsonBody));
     const attSections = attachments.map(att => encodeAttachmentWire(att));
     const attTotalSize = attSections.reduce((sum, s) => sum + s.length, 0);
+
+    // Plaintext fast path: write directly into the final frame buffer instead
+    // of building a separate composite and copying it again (mirrors the Rust
+    // single-buffer encode). The JSON bytes copy is unavoidable because
+    // TextEncoder.encode allocates its own buffer.
+    if (encryption === EncryptionKind.None) {
+      const frameLen = 2 + 4 + jsonBytes.length + 1 + attTotalSize;
+      if (frameLen - 2 > maxPayload) {
+        throw new ProtocolError(`Payload too large: ${frameLen - 2} > ${maxPayload}`);
+      }
+      const frame = new Uint8Array(4 + frameLen);
+      const view = new DataView(frame.buffer);
+      view.setUint32(0, frameLen, false);
+      frame[4] = messageType;
+      frame[5] = EncryptionKind.None;
+      view.setUint32(6, jsonBytes.length, false);
+      frame.set(jsonBytes, 10);
+      frame[10 + jsonBytes.length] = attachments.length;
+      let offset = 11 + jsonBytes.length;
+      for (const section of attSections) {
+        frame.set(section, offset);
+        offset += section.length;
+      }
+      return frame;
+    }
+
+    // Encrypted path: build the composite, encrypt it, then wrap the frame.
     const composite = new Uint8Array(4 + jsonBytes.length + 1 + attTotalSize);
     const cView = new DataView(composite.buffer);
     cView.setUint32(0, jsonBytes.length, false);
@@ -141,9 +172,6 @@ export class FrameCodec {
 
     let payload;
     switch (encryption) {
-      case EncryptionKind.None:
-        payload = composite;
-        break;
       case EncryptionKind.ChaCha20:
         payload = this.#encryptChaCha20(composite);
         break;
@@ -223,7 +251,7 @@ export class FrameCodec {
     const attCount = composite[4 + metaLen];
     let attOffset = 4 + metaLen + 1;
 
-    const body = JSON.parse(new TextDecoder().decode(jsonBytes));
+    const body = JSON.parse(TEXT_DECODER.decode(jsonBytes));
 
     // Parse binary attachment sections.
     const attachments = [];
@@ -242,6 +270,9 @@ export class FrameCodec {
   // ─── ChaCha20-Poly1305 (uses @noble/ciphers) ──────────────────────────────
 
   #encryptChaCha20(plaintext) {
+    // NOTE: chacha20poly1305(key, nonce) is constructed per frame by design —
+    // the AEAD requires a fresh nonce each call and @noble/ciphers exposes no
+    // safe cross-frame key-schedule cache, so there is nothing to hoist here.
     if (!this.#chacha20Key) throw new ProtocolError('Missing ChaCha20 key');
     const { chacha20poly1305 } = getCiphers();
     const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
@@ -306,10 +337,9 @@ function messageTypeForBody(body) {
  * Layout: id_len:u8 | id | name_len:u8 | name | ct_len:u8 | content_type | data_len:u32(be) | raw_data
  */
 function encodeAttachmentWire(att) {
-  const enc = new TextEncoder();
-  const idBytes = enc.encode(att.id);
-  const nameBytes = enc.encode(att.name);
-  const ctBytes = enc.encode(att.content_type);
+  const idBytes = TEXT_ENCODER.encode(att.id);
+  const nameBytes = TEXT_ENCODER.encode(att.name);
+  const ctBytes = TEXT_ENCODER.encode(att.content_type);
   const data = att.data instanceof Uint8Array ? att.data : new Uint8Array(att.data);
   const total = 1 + idBytes.length + 1 + nameBytes.length + 1 + ctBytes.length + 4 + data.length;
   const buf = new Uint8Array(total);
@@ -331,21 +361,23 @@ function encodeAttachmentWire(att) {
  * @returns {[object, number]} [attachment, newOffset]
  */
 function decodeAttachmentWire(buf, offset) {
-  const dec = new TextDecoder();
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = offset;
 
   const idLen = buf[pos++];
-  const id = dec.decode(buf.subarray(pos, pos + idLen)); pos += idLen;
+  const id = TEXT_DECODER.decode(buf.subarray(pos, pos + idLen)); pos += idLen;
 
   const nameLen = buf[pos++];
-  const name = dec.decode(buf.subarray(pos, pos + nameLen)); pos += nameLen;
+  const name = TEXT_DECODER.decode(buf.subarray(pos, pos + nameLen)); pos += nameLen;
 
   const ctLen = buf[pos++];
-  const content_type = dec.decode(buf.subarray(pos, pos + ctLen)); pos += ctLen;
+  const content_type = TEXT_DECODER.decode(buf.subarray(pos, pos + ctLen)); pos += ctLen;
 
   const dataLen = view.getUint32(pos, false); pos += 4;
-  const data = buf.slice(pos, pos + dataLen); pos += dataLen;
+  // Zero-copy view into the (plaintext) frame buffer. The view retains the
+  // underlying buffer until released; for encrypted frames `buf` is already a
+  // fresh decrypted allocation, so no extra large buffer is pinned.
+  const data = buf.subarray(pos, pos + dataLen); pos += dataLen;
 
   return [{ id, name, content_type, data }, pos];
 }
