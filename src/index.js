@@ -3,9 +3,9 @@
  *
  * @example
  * ```js
- * import { WscallClient, createTextAttachment, attachmentRef } from 'wscall-client';
+ * import { WscallClient, WscallClientConfig, createTextAttachment, attachmentRef } from 'wscall-client';
  *
- * const client = await WscallClient.connect('ws://127.0.0.1:9001/socket');
+ * const client = await WscallClient.connect('ws://127.0.0.1:9001/socket', WscallClientConfig.ecdh());
  *
  * // Make an API call
  * const result = await client.call('system.echo', { message: 'hello' });
@@ -23,7 +23,7 @@
  * ```
  */
 
-export { WscallClient, ClientError } from './client.js';
+export { WscallClient, WscallClientConfig, ClientError } from './client.js';
 export {
   FrameCodec,
   ProtocolError,

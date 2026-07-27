@@ -127,10 +127,103 @@ class PendingMap {
   }
 }
 
+// ─── WscallClientConfig ───────────────────────────────────────────────────────
+
+/**
+ * Configuration for establishing a WscallClient connection.
+ *
+ * Bundles all user-tunable connection parameters into a single value object.
+ * Use the static factory methods for common presets, or construct manually
+ * with the builder-style `with*` methods.
+ *
+ * @example
+ * ```js
+ * // ECDH dynamic key agreement (recommended default)
+ * const config = WscallClientConfig.ecdh();
+ *
+ * // Pre-shared ChaCha20 key
+ * const config = WscallClientConfig.pskChaCha20(key);
+ *
+ * // Plaintext (development only)
+ * const config = WscallClientConfig.plaintext();
+ *
+ * const client = await WscallClient.connect('ws://127.0.0.1:9001/socket', config);
+ * ```
+ */
+export class WscallClientConfig {
+  /** @type {Uint8Array|null} 32-byte ChaCha20-Poly1305 pre-shared key */
+  chacha20Key = null;
+  /** @type {Uint8Array|null} 32-byte AES-256-GCM pre-shared key */
+  aes256Key = null;
+  /** @type {boolean} Use ECDH dynamic key agreement */
+  useEcdh = true;
+  /** @type {boolean} Auto reconnect on unexpected disconnect */
+  autoReconnect = true;
+  /** @type {number} Default request timeout (ms) */
+  timeout = DEFAULT_TIMEOUT_MS;
+  /** @type {object} Default metadata sent with requests */
+  metadata = {};
+  /** @type {string[]} Failover server URLs tried when the primary is unreachable */
+  failoverUrls = [];
+
+  /** Creates a config with the recommended secure defaults (ECDH + ChaCha20 + auto-reconnect). */
+  static default() {
+    return new WscallClientConfig();
+  }
+
+  /** Convenience: ECDH dynamic key agreement (the default). */
+  static ecdh() {
+    return new WscallClientConfig();
+  }
+
+  /** Convenience: plaintext transport with no encryption (development only). */
+  static plaintext() {
+    const c = new WscallClientConfig();
+    c.useEcdh = false;
+    return c;
+  }
+
+  /** Convenience: pre-shared ChaCha20-Poly1305 key (no ECDH handshake). */
+  static pskChaCha20(key) {
+    const c = new WscallClientConfig();
+    c.chacha20Key = key;
+    c.useEcdh = false;
+    return c;
+  }
+
+  /** Convenience: pre-shared AES-256-GCM key (no ECDH handshake). */
+  static pskAes256(key) {
+    const c = new WscallClientConfig();
+    c.aes256Key = key;
+    c.useEcdh = false;
+    return c;
+  }
+
+  /** Builder: enable or disable ECDH. */
+  withUseEcdh(v) { this.useEcdh = v; return this; }
+  /** Builder: enable or disable auto-reconnect. */
+  withAutoReconnect(v) { this.autoReconnect = v; return this; }
+  /** Builder: set default timeout (ms). */
+  withTimeout(ms) { this.timeout = ms; return this; }
+  /** Builder: set default metadata. */
+  withMetadata(meta) { this.metadata = meta; return this; }
+  /** Builder: set a pre-shared ChaCha20 key (disables ECDH). */
+  withChaCha20Key(key) { this.chacha20Key = key; this.useEcdh = false; return this; }
+  /** Builder: set a pre-shared AES-256 key (disables ECDH). */
+  withAes256Key(key) { this.aes256Key = key; this.useEcdh = false; return this; }
+  /** Builder: append a single failover URL (can be called multiple times). */
+  withFailoverUrl(url) { this.failoverUrls.push(url); return this; }
+  /** Builder: set the full failover URL list (replaces any previously added). */
+  withFailoverUrls(urls) { this.failoverUrls = [...urls]; return this; }
+}
+
 // ─── WscallClient ─────────────────────────────────────────────────────────────
 
 export class WscallClient {
-  #url;
+  /** @type {string[]} All candidate server URLs: [primary, ...failover] */
+  #urls;
+  /** @type {number} Index of the last successfully connected URL */
+  #lastUrlIdx = 0;
   #codec;
   #defaultEncryption;
   #autoReconnect;
@@ -165,7 +258,8 @@ export class WscallClient {
 
   /**
    * @param {object} options
-   * @param {string} options.url - WebSocket URL (ws:// or wss://)
+   * @param {string} options.url - Primary WebSocket URL (ws:// or wss://)
+   * @param {string[]} [options.failoverUrls] - Backup URLs for failover
    * @param {Uint8Array} [options.chacha20Key] - 32-byte ChaCha20-Poly1305 key
    * @param {Uint8Array} [options.aes256Key] - 32-byte AES-256-GCM key
    * @param {boolean} [options.useEcdh=false] - Use ECDH dynamic key agreement
@@ -174,11 +268,11 @@ export class WscallClient {
    * @param {object} [options.metadata] - Default metadata sent with requests
    */
   constructor(options = {}) {
-    const { url, chacha20Key, aes256Key, useEcdh = false, autoReconnect = true, timeout = DEFAULT_TIMEOUT_MS, metadata = {} } = options;
+    const { url, failoverUrls = [], chacha20Key, aes256Key, useEcdh = false, autoReconnect = true, timeout = DEFAULT_TIMEOUT_MS, metadata = {} } = options;
 
     if (!url) throw new Error('url is required');
 
-    this.#url = url;
+    this.#urls = [url, ...failoverUrls];
     this.#autoReconnect = autoReconnect;
     this.#defaultTimeout = timeout;
     this.#metadata = metadata;
@@ -201,32 +295,59 @@ export class WscallClient {
 
   // ─── Static Connectors ──────────────────────────────────────────────────────
 
-  /** Connect with plaintext transport. */
-  static async connect(url, options = {}) {
-    const client = new WscallClient({ url, ...options });
+  /**
+   * Connect to a WSCALL server with the given configuration.
+   *
+   * This is the unified entry point. Pass a {@link WscallClientConfig} for
+   * full control, or a plain options object for backward compatibility.
+   *
+   * @param {string} url - WebSocket URL (ws:// or wss://)
+   * @param {WscallClientConfig|object} [config] - Connection configuration
+   * @returns {Promise<WscallClient>}
+   */
+  static async connect(url, config = {}) {
+    let options;
+    if (config instanceof WscallClientConfig) {
+      options = {
+        url,
+        failoverUrls: config.failoverUrls,
+        chacha20Key: config.chacha20Key,
+        aes256Key: config.aes256Key,
+        useEcdh: config.useEcdh,
+        autoReconnect: config.autoReconnect,
+        timeout: config.timeout,
+        metadata: config.metadata,
+      };
+    } else {
+      options = { url, ...config };
+    }
+    const client = new WscallClient(options);
     await client.connect();
     return client;
   }
 
-  /** Connect with ChaCha20-Poly1305 encryption. */
+  /**
+   * Connect with ChaCha20-Poly1305 encryption.
+   * @deprecated Use WscallClient.connect(url, WscallClientConfig.pskChaCha20(key))
+   */
   static async connectWithChaCha20(url, key, options = {}) {
-    const client = new WscallClient({ url, chacha20Key: key, ...options });
-    await client.connect();
-    return client;
+    return WscallClient.connect(url, WscallClientConfig.pskChaCha20(key).withMetadata(options.metadata || {}));
   }
 
-  /** Connect with AES-256-GCM encryption. */
+  /**
+   * Connect with AES-256-GCM encryption.
+   * @deprecated Use WscallClient.connect(url, WscallClientConfig.pskAes256(key))
+   */
   static async connectWithAes256(url, key, options = {}) {
-    const client = new WscallClient({ url, aes256Key: key, ...options });
-    await client.connect();
-    return client;
+    return WscallClient.connect(url, WscallClientConfig.pskAes256(key).withMetadata(options.metadata || {}));
   }
 
-  /** Connect using ECDH dynamic key agreement (no pre-shared key needed). */
+  /**
+   * Connect using ECDH dynamic key agreement (no pre-shared key needed).
+   * @deprecated Use WscallClient.connect(url, WscallClientConfig.ecdh())
+   */
   static async connectWithEcdh(url, options = {}) {
-    const client = new WscallClient({ url, useEcdh: true, ...options });
-    await client.connect();
-    return client;
+    return WscallClient.connect(url, WscallClientConfig.ecdh().withMetadata(options.metadata || {}));
   }
 
   // ─── Connection Management ──────────────────────────────────────────────────
@@ -255,6 +376,9 @@ export class WscallClient {
 
   /** Whether the client is currently connected. */
   get isConnected() { return this.#connected; }
+
+  /** The URL of the last successfully connected server. */
+  get #currentUrl() { return this.#urls[this.#lastUrlIdx]; }
 
   // ─── Event Registration ─────────────────────────────────────────────────────
 
@@ -288,7 +412,7 @@ export class WscallClient {
     this.#connectedHandlers.push(handler);
     // If already connected, fire immediately
     if (this.#connected) {
-      handler({ url: this.#url });
+      handler({ url: this.#currentUrl });
     }
     return this;
   }
@@ -363,15 +487,66 @@ export class WscallClient {
 
   async #establishConnection() {
     const generation = ++this.#generation;
-
-    let ws;
     const WebSocketImpl = typeof WebSocket !== 'undefined' ? WebSocket : (await import('ws')).default;
-    ws = new WebSocketImpl(this.#url);
 
     return new Promise((resolve, reject) => {
+      // Failover: iterate through candidate URLs starting from the last
+      // successful index (sticky failover).
+      const start = this.#lastUrlIdx;
+      const count = this.#urls.length;
+      let offset = 0;
+      let lastError = null;
 
-      ws.binaryType = 'arraybuffer';
-      this.#ws = ws;
+      const tryNext = () => {
+        if (this.#generation !== generation || this.#shutdown) {
+          reject(new ClientError('Connection cancelled', 'CANCELLED'));
+          return;
+        }
+        if (offset >= count) {
+          reject(lastError || new ClientError('All server URLs unreachable', 'ALL_UNREACHABLE'));
+          return;
+        }
+
+        const idx = (start + offset) % count;
+        offset++;
+        const ws = new WebSocketImpl(this.#urls[idx]);
+        ws.binaryType = 'arraybuffer';
+
+        const onFail = (err) => {
+          ws.removeEventListener?.('open', onOpen);
+          ws.removeEventListener?.('error', onFail);
+          ws.onopen = null;
+          ws.onerror = null;
+          lastError = new ClientError(
+            `${this.#urls[idx]}: ${err?.message || 'connection failed'}`,
+            'CONNECTION_FAILED'
+          );
+          tryNext();
+        };
+
+        const onOpen = () => {
+          ws.removeEventListener?.('open', onOpen);
+          ws.removeEventListener?.('error', onFail);
+          ws.onopen = null;
+          ws.onerror = null;
+          this.#lastUrlIdx = idx;
+          this.#setupConnection(ws, generation, resolve, reject);
+        };
+
+        ws.addEventListener ? ws.addEventListener('open', onOpen) : (ws.onopen = onOpen);
+        ws.addEventListener ? ws.addEventListener('error', onFail) : (ws.onerror = onFail);
+      };
+
+      tryNext();
+    });
+  }
+
+  /**
+   * Set up message/close/heartbeat handlers on an already-open WebSocket.
+   * Handles the optional ECDH handshake before marking the connection ready.
+   */
+  #setupConnection(ws, generation, resolve, reject) {
+    this.#ws = ws;
 
       // ECDH handshake state
       let handshakePending = this.#useEcdh;
@@ -398,12 +573,7 @@ export class WscallClient {
         }
       };
 
-      const onOpen = async () => {
-        // Only remove the open/error listeners, keep message/close for ongoing communication
-        ws.removeEventListener?.('open', onOpen);
-        ws.removeEventListener?.('error', onError);
-        ws.onopen = null;
-        ws.onerror = null;
+      const onOpenAsync = async () => {
         if (this.#generation !== generation) return;
 
         if (this.#useEcdh) {
@@ -422,20 +592,9 @@ export class WscallClient {
         }
       };
 
-      const onError = (err) => {
-        ws.removeEventListener?.('open', onOpen);
-        ws.removeEventListener?.('error', onError);
-        ws.onopen = null;
-        ws.onerror = null;
-        if (this.#generation !== generation) return;
-        const error = new ClientError(
-          err?.message || 'WebSocket connection failed',
-          'CONNECTION_FAILED'
-        );
-        if (!this.#connected) {
-          reject(error);
-        }
-      };
+      // The socket is already open (failover loop resolved on 'open'),
+      // so kick off the handshake / completion immediately.
+      onOpenAsync();
 
       const onClose = (event) => {
         // Clean up all listeners on close
@@ -503,19 +662,14 @@ export class WscallClient {
 
       // Support both addEventListener (browser) and on* (Node ws)
       if (ws.addEventListener) {
-        ws.addEventListener('open', onOpen);
-        ws.addEventListener('error', onError);
         ws.addEventListener('close', onClose);
         ws.addEventListener('message', onMessage);
         ws.addEventListener('pong', onPong);
       } else {
-        ws.onopen = onOpen;
-        ws.onerror = onError;
         ws.onclose = onClose;
         ws.onmessage = onMessage;
         ws.onpong = onPong;
       }
-    });
   }
 
   #handleDisconnect(reason, willReconnect) {
@@ -533,7 +687,7 @@ export class WscallClient {
     // Notify disconnect handlers
     const shouldReconnect = willReconnect && !this.#shutdown && this.#autoReconnect;
     const event = {
-      url: this.#url,
+      url: this.#currentUrl,
       reason,
       willReconnect: shouldReconnect,
       retryAfter: shouldReconnect ? this.#reconnectDelay(1) : null,
@@ -712,7 +866,7 @@ export class WscallClient {
   // ─── Internal: Lifecycle Events ─────────────────────────────────────────────
 
   #emitConnected() {
-    const event = { url: this.#url };
+    const event = { url: this.#currentUrl };
     for (const handler of this.#connectedHandlers) {
       try { handler(event); } catch { /* ignore handler errors */ }
     }

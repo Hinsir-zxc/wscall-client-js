@@ -10,7 +10,7 @@
  */
 
 import { chacha20poly1305 } from '@noble/ciphers/chacha';
-import { WscallClient, initCiphers, createTextAttachment, createBytesAttachment, attachmentRef } from '../src/index.js';
+import { WscallClient, WscallClientConfig, initCiphers, createTextAttachment, createBytesAttachment, attachmentRef } from '../src/index.js';
 
 // Initialize ChaCha20-Poly1305 cipher backend (needed for both PSK and ECDH modes)
 initCiphers({ chacha20poly1305 });
@@ -25,14 +25,13 @@ async function main() {
   console.log(`🚀 Connecting to WSCALL server at ws://127.0.0.1:9001/socket (${mode})...\n`);
 
   const client = useEcdh
-    ? await WscallClient.connectWithEcdh(
+    ? await WscallClient.connect(
         'ws://127.0.0.1:9001/socket',
-        { metadata: { client_name: 'js-demo' } }
+        WscallClientConfig.ecdh().withMetadata({ client_name: 'js-demo' })
       )
-    : await WscallClient.connectWithChaCha20(
+    : await WscallClient.connect(
         'ws://127.0.0.1:9001/socket',
-        DEMO_KEY,
-        { metadata: { client_name: 'js-demo' } }
+        WscallClientConfig.pskChaCha20(DEMO_KEY).withMetadata({ client_name: 'js-demo' })
       );
 
   // ─── Lifecycle Hooks ──────────────────────────────────────────────────────────
