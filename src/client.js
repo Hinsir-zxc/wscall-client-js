@@ -775,7 +775,7 @@ export class WscallClient {
 
   async #sendPacket(body) {
     if (!this.#ws || !this.#connected) throw ClientError.disconnected();
-    const frame = await this.#codec.encode(body, this.#defaultEncryption);
+    const frame = await this.#codec.encode(body);
     this.#ws.send(frame);
   }
 

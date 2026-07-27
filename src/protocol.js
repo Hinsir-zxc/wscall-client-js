@@ -1,13 +1,16 @@
 /**
- * WSCALL binary protocol codec (protocol v2).
+ * WSCALL binary protocol codec (protocol v3).
  *
  * Frame layout (big-endian):
  * ┌──────────────────────────────────────────────────────────────────────┐
- * │ 4 bytes frame_len (u32 BE) │ 1 byte msg_type │ 1 byte encryption │ payload │
+ * │ 4 bytes frame_len (u32 BE) │ 1 byte msg_type │        payload        │
  * └──────────────────────────────────────────────────────────────────────┘
- * frame_len = 2 + payload.length
+ * frame_len = 1 + payload.length
  *
- * Protocol v2 composite payload (after decryption):
+ * The encryption mode is a connection-level property configured on the codec
+ * (via withChaCha20Key / withAes256Key); it is NOT carried per-frame.
+ *
+ * Protocol v3 composite payload (after decryption):
  * ┌──────────────────────────────────────────────────────────────────────┐
  * │ 4 bytes meta_len (u32 BE) │ JSON_bytes │ 1 byte att_count │ [att sections] │
  * └──────────────────────────────────────────────────────────────────────┘
@@ -70,28 +73,34 @@ export class FrameCodec {
   #chacha20Key = null; // Uint8Array(32)
   #aes256Key = null;   // CryptoKey (imported lazily)
   #aes256RawKey = null; // Uint8Array(32) raw bytes for lazy import
+  #wireEncryption = EncryptionKind.None; // connection-level encryption mode
   #maxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
 
   constructor() {}
 
-  /** Configure ChaCha20-Poly1305 key (32 bytes). */
+  /** Configure ChaCha20-Poly1305 key (32 bytes). Sets wire encryption to ChaCha20. */
   withChaCha20Key(key) {
     if (!(key instanceof Uint8Array) || key.length !== 32) {
       throw new ProtocolError('ChaCha20 key must be a 32-byte Uint8Array');
     }
     this.#chacha20Key = key;
+    this.#wireEncryption = EncryptionKind.ChaCha20;
     return this;
   }
 
-  /** Configure AES-256-GCM key (32 bytes). */
+  /** Configure AES-256-GCM key (32 bytes). Sets wire encryption to Aes256. */
   withAes256Key(key) {
     if (!(key instanceof Uint8Array) || key.length !== 32) {
       throw new ProtocolError('AES-256 key must be a 32-byte Uint8Array');
     }
     this.#aes256RawKey = key;
     this.#aes256Key = null; // will be imported lazily
+    this.#wireEncryption = EncryptionKind.Aes256;
     return this;
   }
+
+  /** Returns the connection-level encryption mode. */
+  get wireEncryption() { return this.#wireEncryption; }
 
   /** Set maximum frame size. */
   withMaxFrameBytes(max) {
@@ -110,15 +119,16 @@ export class FrameCodec {
   }
 
   /**
-   * Encode a packet body object into a binary WSCALL frame (protocol v2).
+   * Encode a packet body object into a binary WSCALL frame (protocol v3).
    * Attachments in body.a are extracted and encoded as raw binary sections.
+   * Encryption mode is taken from the codec's wireEncryption (connection-level).
    * @param {object} body - Packet body (will be serialized with short keys)
-   * @param {number} encryption - EncryptionKind value
    * @returns {Promise<Uint8Array>} Encoded binary frame
    */
-  async encode(body, encryption = EncryptionKind.None) {
+  async encode(body) {
     const messageType = messageTypeForBody(body);
-    const maxPayload = this.#maxFrameBytes - 6;
+    const encryption = this.#wireEncryption;
+    const maxPayload = this.#maxFrameBytes - 5;
 
     // Extract attachments and remove from JSON serialization.
     const attachments = body.a || [];
@@ -129,24 +139,20 @@ export class FrameCodec {
     const attSections = attachments.map(att => encodeAttachmentWire(att));
     const attTotalSize = attSections.reduce((sum, s) => sum + s.length, 0);
 
-    // Plaintext fast path: write directly into the final frame buffer instead
-    // of building a separate composite and copying it again (mirrors the Rust
-    // single-buffer encode). The JSON bytes copy is unavoidable because
-    // TextEncoder.encode allocates its own buffer.
+    // Plaintext fast path: write directly into the final frame buffer.
     if (encryption === EncryptionKind.None) {
-      const frameLen = 2 + 4 + jsonBytes.length + 1 + attTotalSize;
-      if (frameLen - 2 > maxPayload) {
-        throw new ProtocolError(`Payload too large: ${frameLen - 2} > ${maxPayload}`);
+      const frameLen = 1 + 4 + jsonBytes.length + 1 + attTotalSize;
+      if (frameLen - 1 > maxPayload) {
+        throw new ProtocolError(`Payload too large: ${frameLen - 1} > ${maxPayload}`);
       }
       const frame = new Uint8Array(4 + frameLen);
       const view = new DataView(frame.buffer);
       view.setUint32(0, frameLen, false);
       frame[4] = messageType;
-      frame[5] = EncryptionKind.None;
-      view.setUint32(6, jsonBytes.length, false);
-      frame.set(jsonBytes, 10);
-      frame[10 + jsonBytes.length] = attachments.length;
-      let offset = 11 + jsonBytes.length;
+      view.setUint32(5, jsonBytes.length, false);
+      frame.set(jsonBytes, 9);
+      frame[9 + jsonBytes.length] = attachments.length;
+      let offset = 10 + jsonBytes.length;
       for (const section of attSections) {
         frame.set(section, offset);
         offset += section.length;
@@ -186,25 +192,25 @@ export class FrameCodec {
       throw new ProtocolError(`Encrypted payload too large: ${payload.length} > ${maxPayload}`);
     }
 
-    const frameLen = 2 + payload.length;
+    const frameLen = 1 + payload.length;
     const frame = new Uint8Array(4 + frameLen);
     const view = new DataView(frame.buffer);
     view.setUint32(0, frameLen, false); // big-endian
     frame[4] = messageType;
-    frame[5] = encryption;
-    frame.set(payload, 6);
+    frame.set(payload, 5);
     return frame;
   }
 
   /**
-   * Decode a binary WSCALL frame into a packet body object (protocol v2).
+   * Decode a binary WSCALL frame into a packet body object (protocol v3).
    * Attachments are parsed from binary sections and injected as body.a.
+   * Encryption mode is taken from the codec's wireEncryption (connection-level).
    * @param {Uint8Array|ArrayBuffer} data - Raw frame bytes
-   * @returns {Promise<{messageType: number, encryption: number, body: object}>}
+   * @returns {Promise<{messageType: number, body: object}>}
    */
   async decode(data) {
     const frame = data instanceof Uint8Array ? data : new Uint8Array(data);
-    if (frame.length < 6) {
+    if (frame.length < 5) {
       throw new ProtocolError('Frame too short');
     }
 
@@ -220,11 +226,10 @@ export class FrameCodec {
     }
 
     const messageType = frame[4];
-    const encryption = frame[5];
-    const encryptedPayload = frame.subarray(6);
+    const encryptedPayload = frame.subarray(5);
 
     let composite;
-    switch (encryption) {
+    switch (this.#wireEncryption) {
       case EncryptionKind.None:
         composite = encryptedPayload;
         break;
@@ -235,7 +240,7 @@ export class FrameCodec {
         composite = await this.#decryptAes256(encryptedPayload);
         break;
       default:
-        throw new ProtocolError(`Unknown encryption kind: ${encryption}`);
+        throw new ProtocolError(`Unknown encryption kind: ${this.#wireEncryption}`);
     }
 
     // Parse composite: meta_len:u32 | JSON | att_count:u8 | [att sections]
@@ -264,7 +269,7 @@ export class FrameCodec {
       body.a = attachments;
     }
 
-    return { messageType, encryption, body };
+    return { messageType, body };
   }
 
   // ─── ChaCha20-Poly1305 (uses @noble/ciphers) ──────────────────────────────
@@ -434,7 +439,7 @@ export function buildEventAck(eventId, ok = true, receipt = {}, error = undefine
 }
 
 /**
- * Create a file attachment object (raw binary, protocol v2).
+ * Create a file attachment object (raw binary, protocol v3).
  * @param {string} id - Attachment identifier
  * @param {string} name - File name
  * @param {string} contentType - MIME type
