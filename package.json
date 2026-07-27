@@ -7,6 +7,10 @@
   "exports": {
     ".": "./src/index.js"
   },
+  "files": [
+    "src/",
+    "LICENSE"
+  ],
   "scripts": {
     "demo": "node demo/demo.js",
     "test": "node --test test/"
@@ -18,9 +22,21 @@
     "binary-protocol",
     "realtime",
     "chacha20",
-    "aes-gcm"
+    "aes-gcm",
+    "ecdh",
+    "x25519",
+    "event-driven"
   ],
+  "author": "Hinsir-zxc",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hinsir-zxc/wscall-client-js.git"
+  },
+  "homepage": "https://github.com/Hinsir-zxc/wscall-client-js#readme",
+  "bugs": {
+    "url": "https://github.com/Hinsir-zxc/wscall-client-js/issues"
+  },
   "engines": {
     "node": ">=18.0.0"
   },
