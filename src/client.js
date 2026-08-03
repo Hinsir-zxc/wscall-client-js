@@ -18,9 +18,11 @@ import {
   K_API_RESPONSE,
   K_EVENT_EMIT,
   K_EVENT_ACK,
+  K_AUTH_RESPONSE,
   buildApiRequest,
   buildEventEmit,
   buildEventAck,
+  buildAuthRequest,
   ProtocolError,
   generateEcdhKeypair,
   parsePeerPublic,
@@ -34,6 +36,8 @@ const IDLE_TIMEOUT_MS = 45_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const RECONNECT_BASE_DELAY_MS = 3_000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
+/** Timeout for the auth handshake (AuthRequest -> AuthResponse). */
+const AUTH_TIMEOUT_MS = 10_000;
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -61,6 +65,14 @@ export class ClientError extends Error {
     return new ClientError(
       errorPayload?.message || 'Remote error',
       errorPayload?.code || 'REMOTE_ERROR',
+      errorPayload
+    );
+  }
+
+  static authFailed(errorPayload) {
+    return new ClientError(
+      errorPayload?.message || 'Authentication failed',
+      errorPayload?.code || 'AUTH_FAILED',
       errorPayload
     );
   }
@@ -165,6 +177,9 @@ export class WscallClientConfig {
   metadata = {};
   /** @type {string[]} Failover server URLs tried when the primary is unreachable */
   failoverUrls = [];
+  /** @type {string|null} Credential (e.g. token) submitted during the auth
+   * handshake. Leave null when the server does not require authentication. */
+  credential = null;
 
   /** Creates a config with the recommended secure defaults (ECDH + ChaCha20 + auto-reconnect). */
   static default() {
@@ -215,6 +230,9 @@ export class WscallClientConfig {
   withFailoverUrl(url) { this.failoverUrls.push(url); return this; }
   /** Builder: set the full failover URL list (replaces any previously added). */
   withFailoverUrls(urls) { this.failoverUrls = [...urls]; return this; }
+  /** Builder: set the credential (token) submitted during the auth handshake.
+   * Authentication failures surface as AUTH_FAILED errors from `connect`. */
+  withCredential(credential) { this.credential = credential; return this; }
 }
 
 // ─── WscallClient ─────────────────────────────────────────────────────────────
@@ -230,6 +248,8 @@ export class WscallClient {
   #defaultTimeout;
   #metadata;
   #useEcdh = false;
+  /** @type {string|null} Credential submitted during the auth handshake */
+  #credential = null;
 
   // Connection state
   #ws = null;
@@ -266,9 +286,10 @@ export class WscallClient {
    * @param {boolean} [options.autoReconnect=true] - Auto reconnect on disconnect
    * @param {number} [options.timeout=10000] - Default request timeout (ms)
    * @param {object} [options.metadata] - Default metadata sent with requests
+   * @param {string} [options.credential] - Credential for the auth handshake
    */
   constructor(options = {}) {
-    const { url, failoverUrls = [], chacha20Key, aes256Key, useEcdh = false, autoReconnect = true, timeout = DEFAULT_TIMEOUT_MS, metadata = {} } = options;
+    const { url, failoverUrls = [], chacha20Key, aes256Key, useEcdh = false, autoReconnect = true, timeout = DEFAULT_TIMEOUT_MS, metadata = {}, credential = null } = options;
 
     if (!url) throw new Error('url is required');
 
@@ -277,6 +298,7 @@ export class WscallClient {
     this.#defaultTimeout = timeout;
     this.#metadata = metadata;
     this.#useEcdh = useEcdh;
+    this.#credential = credential;
 
     this.#codec = new FrameCodec();
     if (useEcdh) {
@@ -317,6 +339,7 @@ export class WscallClient {
         autoReconnect: config.autoReconnect,
         timeout: config.timeout,
         metadata: config.metadata,
+        credential: config.credential,
       };
     } else {
       options = { url, ...config };
@@ -555,6 +578,10 @@ export class WscallClient {
       // buffered here and replayed once the session key is ready.
       let handshakeBuffer = [];
 
+      // Auth handshake state (optional, only when a credential is configured).
+      let authPending = false;
+      let authTimer = null;
+
       const completeConnection = () => {
         this.#connected = true;
         this.#reconnectAttempt = 0;
@@ -573,6 +600,32 @@ export class WscallClient {
         }
       };
 
+      // Auth phase: if a credential is configured, send an AuthRequest frame
+      // (encrypted with the session key in ECDH mode) and wait for the
+      // AuthResponse before marking the connection ready.
+      const startAuthOrComplete = () => {
+        if (!this.#credential) {
+          completeConnection();
+          return;
+        }
+        authPending = true;
+        authTimer = setTimeout(() => {
+          if (!authPending) return;
+          authPending = false;
+          reject(new ClientError('Auth handshake timed out', 'AUTH_TIMEOUT'));
+          try { ws.close(); } catch { /* ignore */ }
+        }, AUTH_TIMEOUT_MS);
+        if (authTimer.unref) authTimer.unref();
+        this.#codec
+          .encode(buildAuthRequest(this.#credential))
+          .then((frame) => ws.send(frame))
+          .catch((err) => {
+            authPending = false;
+            clearTimeout(authTimer);
+            reject(new ClientError(`Failed to send auth frame: ${err.message}`, 'AUTH_ERROR'));
+          });
+      };
+
       const onOpenAsync = async () => {
         if (this.#generation !== generation) return;
 
@@ -588,7 +641,7 @@ export class WscallClient {
             reject(new ClientError(`ECDH keypair generation failed: ${err.message}`, 'ECDH_ERROR'));
           }
         } else {
-          completeConnection();
+          startAuthOrComplete();
         }
       };
 
@@ -633,7 +686,7 @@ export class WscallClient {
                 this.#codec.withChaCha20Key(sessionKey);
                 this.#defaultEncryption = EncryptionKind.ChaCha20;
                 handshakePending = false;
-                completeConnection();
+                startAuthOrComplete();
               })
               .catch((err) => {
                 reject(new ClientError(
@@ -649,6 +702,35 @@ export class WscallClient {
 
         if (handshakePending === 'deriving') {
           handshakeBuffer.push(data);
+          return;
+        }
+
+        if (authPending) {
+          // Expect an AuthResponse frame; any other frame is buffered and
+          // replayed after the auth handshake completes.
+          this.#codec
+            .decode(data)
+            .then(({ body }) => {
+              if (!authPending) return;
+              if (body.k !== K_AUTH_RESPONSE) {
+                handshakeBuffer.push(data);
+                return;
+              }
+              authPending = false;
+              clearTimeout(authTimer);
+              if (body.o) {
+                completeConnection();
+              } else {
+                reject(ClientError.authFailed(body.er));
+                try { ws.close(); } catch { /* ignore */ }
+              }
+            })
+            .catch((err) => {
+              if (!authPending) return;
+              authPending = false;
+              clearTimeout(authTimer);
+              reject(new ClientError(`Auth handshake failed: ${err.message}`, 'AUTH_ERROR'));
+            });
           return;
         }
 

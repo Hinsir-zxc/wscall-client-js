@@ -19,21 +19,25 @@
  * │ id_len:u8 │ id │ name_len:u8 │ name │ ct_len:u8 │ content_type │ data_len:u32(be) │ raw_data │
  *
  * JSON body uses compact single-letter keys with a numeric `k` discriminator:
- *   k=0 ApiRequest:  { k, i, r, p, m }
- *   k=1 EventEmit:   { k, i, n, d, m, e }
- *   k=2 ApiResponse: { k, i, o, s, d, er?, m }
- *   k=3 EventAck:    { k, i, o, rc, er? }
+ *   k=0 ApiRequest:   { k, i, r, p, m }
+ *   k=1 EventEmit:    { k, i, n, d, m, e }
+ *   k=2 ApiResponse:  { k, i, o, s, d, er?, m }
+ *   k=3 EventAck:     { k, i, o, rc, er? }
+ *   k=4 AuthRequest:  { k, c }
+ *   k=5 AuthResponse: { k, o, st?, er? }
  */
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-export const MessageType = Object.freeze({ Api: 0x00, Event: 0x01 });
+export const MessageType = Object.freeze({ Api: 0x00, Event: 0x01, Auth: 0x02 });
 export const EncryptionKind = Object.freeze({ None: 0x00, ChaCha20: 0x01, Aes256: 0x02 });
 
 export const K_API_REQUEST = 0;
 export const K_EVENT_EMIT = 1;
 export const K_API_RESPONSE = 2;
 export const K_EVENT_ACK = 3;
+export const K_AUTH_REQUEST = 4;
+export const K_AUTH_RESPONSE = 5;
 
 // ─── ECDH Constants ──────────────────────────────────────────────────────────
 
@@ -332,6 +336,7 @@ function messageTypeForBody(body) {
   const k = body.k;
   if (k === K_API_REQUEST || k === K_API_RESPONSE) return MessageType.Api;
   if (k === K_EVENT_EMIT || k === K_EVENT_ACK) return MessageType.Event;
+  if (k === K_AUTH_REQUEST || k === K_AUTH_RESPONSE) return MessageType.Auth;
   throw new ProtocolError(`Unknown packet kind: ${k}`);
 }
 
@@ -436,6 +441,11 @@ export function buildEventAck(eventId, ok = true, receipt = {}, error = undefine
   const body = { k: K_EVENT_ACK, i: eventId, o: ok, rc: receipt };
   if (error) body.er = error;
   return body;
+}
+
+/** Build an AuthRequest packet body (sent during the connection handshake). */
+export function buildAuthRequest(credential) {
+  return { k: K_AUTH_REQUEST, c: credential };
 }
 
 /**

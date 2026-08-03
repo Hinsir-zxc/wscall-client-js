@@ -9,6 +9,7 @@ Works in both **Node.js** (≥18) and modern **browsers** (native WebSocket + We
 - **Protocol v3 binary codec** — compact 5-byte frame header, single-letter JSON keys, raw binary attachments (zero Base64 overhead).
 - **Encryption** — ChaCha20-Poly1305 and AES-256-GCM at frame level; no TLS required.
 - **ECDH key agreement** — X25519 dynamic per-connection session key (forward secrecy), no pre-shared key needed.
+- **Connection authentication** — submit a credential (e.g. token) during the handshake; rejected connections fail fast at `connect` time (requires server ≥ 0.6.0).
 - **Bidirectional messaging** — request/response RPC + server-pushed events with ACK correlation.
 - **Automatic reconnect** — exponential backoff with jitter; sticky failover across multiple server URLs.
 - **Zero-copy attachments** — send and receive binary files inline with RPC params or event data.
@@ -39,9 +40,9 @@ const client = await WscallClient.connect(
   WscallClientConfig.ecdh()
 );
 
-// RPC call
+// RPC call (resolves directly with the response data)
 const res = await client.call('system.echo', { message: 'hello' });
-console.log(res.data); // { message: 'hello' }
+console.log(res); // { message: 'hello' }
 
 // Subscribe to server events
 client.onEvent('chat.message', (event) => {
@@ -49,9 +50,9 @@ client.onEvent('chat.message', (event) => {
   return { received: true }; // sent back as ACK receipt
 });
 
-// Emit an event (with ACK)
-const ack = await client.sendEvent('chat.message', { text: 'hi!' });
-console.log('Server acknowledged:', ack.receipt);
+// Emit an event (resolves with the ACK receipt)
+const receipt = await client.sendEvent('chat.message', { text: 'hi!' });
+console.log('Server acknowledged:', receipt);
 
 client.close();
 ```
@@ -78,6 +79,19 @@ const client = await WscallClient.connect('ws://primary:9001/socket', config);
 ```
 
 On disconnect the client iterates through `[primary, ...failover]` starting from the last successfully connected URL (sticky failover).
+
+### Authenticated connection (server ≥ 0.6.0)
+
+When the server registers an `auth_handler`, submit your credential at connect time. The credential is sent as an encrypted frame right after key agreement — no tokens in URLs or HTTP headers.
+
+```js
+const client = await WscallClient.connect(
+  'ws://127.0.0.1:9001/socket',
+  WscallClientConfig.ecdh().withCredential('my-token')
+);
+```
+
+If the server rejects the credential, `connect` rejects with a `ClientError` whose `code` is the server error code (e.g. `unauthorized`) and whose `details` carries the full error payload.
 
 ### File attachments
 
@@ -112,13 +126,14 @@ Static factory. Connects to a WSCALL server and returns a ready client.
 | `.withMetadata(obj)` | Default metadata sent with requests |
 | `.withFailoverUrl(url)` | Append a failover URL |
 | `.withFailoverUrls(urls)` | Set all failover URLs |
+| `.withCredential(credential)` | Credential (token) for the auth handshake |
 
 ### `client`
 
 | Method | Description |
 |--------|-------------|
-| `call(route, params?, attachments?, opts?)` | RPC call → `Promise<ApiResponse>` |
-| `sendEvent(name, data?, attachments?, opts?)` | Emit event → `Promise<EventAck>` |
+| `call(route, params?, attachments?, opts?)` | RPC call → `Promise<data>` (response data directly) |
+| `sendEvent(name, data?, attachments?, opts?)` | Emit event → `Promise<receipt>` (ACK receipt) |
 | `onEvent(name, handler)` | Subscribe to server events |
 | `offEvent(name, handler?)` | Unsubscribe |
 | `onConnected(handler)` | Connection established hook |
@@ -135,11 +150,11 @@ Static factory. Connects to a WSCALL server and returns a ready client.
 
 ## Protocol Compatibility
 
-This SDK implements **WSCALL Protocol v3** (5-byte frame header, connection-level encryption). It requires a server running `wscall` ≥ 0.5.1.
+This SDK implements **WSCALL Protocol v3** (5-byte frame header, connection-level encryption). It requires a server running `wscall` ≥ 0.5.1; the credential handshake (`withCredential`) requires server ≥ 0.6.0.
 
 | SDK version | Protocol | Server compatibility |
 |-------------|----------|---------------------|
-| 0.3.x | v3 | wscall ≥ 0.5.1 |
+| 0.3.x | v3 | wscall ≥ 0.5.1 (auth: ≥ 0.6.0) |
 | 0.2.x | v2 | wscall 0.4.x – 0.5.0 |
 
 ## Browser Usage
@@ -150,7 +165,7 @@ This SDK implements **WSCALL Protocol v3** (5-byte frame header, connection-leve
 
   const client = await WscallClient.connect('ws://localhost:9001/socket', WscallClientConfig.ecdh());
   const res = await client.call('system.echo', { msg: 'from browser' });
-  console.log(res.data);
+  console.log(res);
 </script>
 ```
 
