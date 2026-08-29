@@ -183,7 +183,7 @@ export class FrameCodec {
     let payload;
     switch (encryption) {
       case EncryptionKind.ChaCha20:
-        payload = this.#encryptChaCha20(composite);
+        payload = await this.#encryptChaCha20(composite);
         break;
       case EncryptionKind.Aes256:
         payload = await this.#encryptAes256(composite);
@@ -238,7 +238,7 @@ export class FrameCodec {
         composite = encryptedPayload;
         break;
       case EncryptionKind.ChaCha20:
-        composite = this.#decryptChaCha20(encryptedPayload);
+        composite = await this.#decryptChaCha20(encryptedPayload);
         break;
       case EncryptionKind.Aes256:
         composite = await this.#decryptAes256(encryptedPayload);
@@ -278,12 +278,12 @@ export class FrameCodec {
 
   // ─── ChaCha20-Poly1305 (uses @noble/ciphers) ──────────────────────────────
 
-  #encryptChaCha20(plaintext) {
+  async #encryptChaCha20(plaintext) {
     // NOTE: chacha20poly1305(key, nonce) is constructed per frame by design —
     // the AEAD requires a fresh nonce each call and @noble/ciphers exposes no
     // safe cross-frame key-schedule cache, so there is nothing to hoist here.
     if (!this.#chacha20Key) throw new ProtocolError('Missing ChaCha20 key');
-    const { chacha20poly1305 } = getCiphers();
+    const { chacha20poly1305 } = await getCiphers();
     const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
     const cipher = chacha20poly1305(this.#chacha20Key, nonce);
     const ciphertext = cipher.encrypt(plaintext);
@@ -294,10 +294,10 @@ export class FrameCodec {
     return result;
   }
 
-  #decryptChaCha20(payload) {
+  async #decryptChaCha20(payload) {
     if (!this.#chacha20Key) throw new ProtocolError('Missing ChaCha20 key');
     if (payload.length < NONCE_LEN) throw new ProtocolError('Encrypted payload too short for ChaCha20');
-    const { chacha20poly1305 } = getCiphers();
+    const { chacha20poly1305 } = await getCiphers();
     const nonce = payload.subarray(0, NONCE_LEN);
     const ciphertext = payload.subarray(NONCE_LEN);
     const cipher = chacha20poly1305(this.#chacha20Key, nonce);
@@ -392,26 +392,31 @@ function decodeAttachmentWire(buf, offset) {
   return [{ id, name, content_type, data }, pos];
 }
 
-// Lazy-load @noble/ciphers to keep it optional
-let _ciphers = null;
-function getCiphers() {
-  if (!_ciphers) {
-    try {
-      // Dynamic import won't work synchronously; use createRequire pattern
-      // In practice this is loaded at module init via the top-level import
-      _ciphers = globalThis.__wscall_ciphers;
-    } catch { /* ignore */ }
+// Lazy-load @noble/ciphers' ChaCha20 backend.
+// A backend explicitly injected via `initCiphers()` takes precedence;
+// otherwise the module is imported dynamically on first use (it is a regular
+// dependency of this package, so this succeeds out of the box in Node and
+// bundlers — no manual initCiphers call required).
+let _ciphersPromise = null;
+async function getCiphers() {
+  if (globalThis.__wscall_ciphers) return globalThis.__wscall_ciphers;
+  if (!_ciphersPromise) {
+    // NOTE: @noble/ciphers' root entry throws on import ("import submodules
+    // instead"), so the `chacha` submodule is imported explicitly.
+    _ciphersPromise = import('@noble/ciphers/chacha').catch((err) => {
+      _ciphersPromise = null;
+      throw new ProtocolError(
+        `ChaCha20-Poly1305 requires @noble/ciphers. Install it: npm i @noble/ciphers (${err.message})`
+      );
+    });
   }
-  if (!_ciphers) {
-    throw new ProtocolError(
-      'ChaCha20-Poly1305 requires @noble/ciphers. Install it: npm i @noble/ciphers'
-    );
-  }
-  return _ciphers;
+  return _ciphersPromise;
 }
 
 /**
- * Initialize the cipher backend. Called automatically by WscallClient.
+ * Initialize the cipher backend explicitly (e.g. to use a custom or bundled
+ * implementation). Optional: by default @noble/ciphers is loaded
+ * automatically on first encrypted frame.
  * @param {{ chacha20poly1305: Function }} ciphers
  */
 export function initCiphers(ciphers) {

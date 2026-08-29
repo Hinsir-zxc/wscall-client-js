@@ -122,7 +122,12 @@ Static factory. Connects to a WSCALL server and returns a ready client.
 | `WscallClientConfig.pskChaCha20(key)` | PSK with ChaCha20-Poly1305 |
 | `WscallClientConfig.pskAes256(key)` | PSK with AES-256-GCM |
 | `.withAutoReconnect(bool)` | Enable/disable auto-reconnect |
-| `.withTimeout(ms)` | Default request timeout |
+| `.withTimeout(ms)` | Default request timeout (default 10s). Raise it for long-running workloads, or pass a per-call `options.timeout` |
+| `.withHeartbeatInterval(ms)` | Keep-alive ping interval (default 15s) |
+| `.withIdleTimeout(ms)` | Inbound idle timeout (default 45s) |
+| `.withReconnectBaseDelay(ms)` | Reconnect backoff base delay (default 3s) |
+| `.withReconnectMaxDelay(ms)` | Reconnect backoff upper bound (default 30s) |
+| `.withAuthTimeout(ms)` | Auth handshake timeout (default 10s) |
 | `.withMetadata(obj)` | Default metadata sent with requests |
 | `.withFailoverUrl(url)` | Append a failover URL |
 | `.withFailoverUrls(urls)` | Set all failover URLs |
@@ -143,7 +148,7 @@ Static factory. Connects to a WSCALL server and returns a ready client.
 ### Reconnect behavior
 
 1. Unexpected disconnects trigger automatic reconnect (default: enabled).
-2. First retry after 3 s, then exponential backoff (×2), capped at 30 s.
+2. First retry after 3 s (`reconnectBaseDelayMs`), then exponential backoff (×2), capped at 30 s (`reconnectMaxDelayMs`).
 3. Random sub-second jitter prevents thundering-herd storms.
 4. With `failoverUrls`, each cycle tries all URLs before applying backoff.
 5. `close()` stops all reconnect attempts.
@@ -154,6 +159,7 @@ This SDK implements **WSCALL Protocol v3** (5-byte frame header, connection-leve
 
 | SDK version | Protocol | Server compatibility |
 |-------------|----------|---------------------|
+| 0.4.x | v3 | wscall ≥ 0.5.1 (auth: ≥ 0.6.0; timing knobs pair best with server ≥ 0.7.0) |
 | 0.3.x | v3 | wscall ≥ 0.5.1 (auth: ≥ 0.6.0) |
 | 0.2.x | v2 | wscall 0.4.x – 0.5.0 |
 

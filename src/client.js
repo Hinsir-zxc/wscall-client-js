@@ -171,8 +171,22 @@ export class WscallClientConfig {
   useEcdh = true;
   /** @type {boolean} Auto reconnect on unexpected disconnect */
   autoReconnect = true;
-  /** @type {number} Default request timeout (ms) */
+  /** @type {number} Default request timeout (ms). Long-running workloads
+   * (large file transfers, heavy computation, big database queries) routinely
+   * exceed the 10s default; raise this or pass a per-call `options.timeout`. */
   timeout = DEFAULT_TIMEOUT_MS;
+  /** @type {number} Keep-alive ping interval (ms). Must stay well below
+   * `idleTimeoutMs` and the server's idle timeout. */
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS;
+  /** @type {number} Drop the connection when no inbound frame arrives within
+   * this window (ms). */
+  idleTimeoutMs = IDLE_TIMEOUT_MS;
+  /** @type {number} Reconnect exponential backoff base delay (ms) */
+  reconnectBaseDelayMs = RECONNECT_BASE_DELAY_MS;
+  /** @type {number} Reconnect exponential backoff upper bound (ms) */
+  reconnectMaxDelayMs = RECONNECT_MAX_DELAY_MS;
+  /** @type {number} Auth handshake (AuthRequest -> AuthResponse) timeout (ms) */
+  authTimeoutMs = AUTH_TIMEOUT_MS;
   /** @type {object} Default metadata sent with requests */
   metadata = {};
   /** @type {string[]} Failover server URLs tried when the primary is unreachable */
@@ -220,6 +234,16 @@ export class WscallClientConfig {
   withAutoReconnect(v) { this.autoReconnect = v; return this; }
   /** Builder: set default timeout (ms). */
   withTimeout(ms) { this.timeout = ms; return this; }
+  /** Builder: set keep-alive ping interval (ms). */
+  withHeartbeatInterval(ms) { this.heartbeatIntervalMs = ms; return this; }
+  /** Builder: set inbound idle timeout (ms). */
+  withIdleTimeout(ms) { this.idleTimeoutMs = ms; return this; }
+  /** Builder: set reconnect backoff base delay (ms). */
+  withReconnectBaseDelay(ms) { this.reconnectBaseDelayMs = ms; return this; }
+  /** Builder: set reconnect backoff upper bound (ms). */
+  withReconnectMaxDelay(ms) { this.reconnectMaxDelayMs = ms; return this; }
+  /** Builder: set auth handshake timeout (ms). */
+  withAuthTimeout(ms) { this.authTimeoutMs = ms; return this; }
   /** Builder: set default metadata. */
   withMetadata(meta) { this.metadata = meta; return this; }
   /** Builder: set a pre-shared ChaCha20 key (disables ECDH). */
@@ -246,6 +270,11 @@ export class WscallClient {
   #defaultEncryption;
   #autoReconnect;
   #defaultTimeout;
+  #heartbeatIntervalMs;
+  #idleTimeoutMs;
+  #reconnectBaseDelayMs;
+  #reconnectMaxDelayMs;
+  #authTimeoutMs;
   #metadata;
   #useEcdh = false;
   /** @type {string|null} Credential submitted during the auth handshake */
@@ -285,17 +314,48 @@ export class WscallClient {
    * @param {boolean} [options.useEcdh=false] - Use ECDH dynamic key agreement
    * @param {boolean} [options.autoReconnect=true] - Auto reconnect on disconnect
    * @param {number} [options.timeout=10000] - Default request timeout (ms)
+   * @param {number} [options.heartbeatIntervalMs=15000] - Keep-alive ping interval (ms)
+   * @param {number} [options.idleTimeoutMs=45000] - Inbound idle timeout (ms)
+   * @param {number} [options.reconnectBaseDelayMs=3000] - Reconnect backoff base delay (ms)
+   * @param {number} [options.reconnectMaxDelayMs=30000] - Reconnect backoff upper bound (ms)
+   * @param {number} [options.authTimeoutMs=10000] - Auth handshake timeout (ms)
    * @param {object} [options.metadata] - Default metadata sent with requests
    * @param {string} [options.credential] - Credential for the auth handshake
    */
   constructor(options = {}) {
-    const { url, failoverUrls = [], chacha20Key, aes256Key, useEcdh = false, autoReconnect = true, timeout = DEFAULT_TIMEOUT_MS, metadata = {}, credential = null } = options;
+    const {
+      url,
+      failoverUrls = [],
+      chacha20Key,
+      aes256Key,
+      useEcdh = false,
+      autoReconnect = true,
+      timeout = DEFAULT_TIMEOUT_MS,
+      heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+      idleTimeoutMs = IDLE_TIMEOUT_MS,
+      reconnectBaseDelayMs = RECONNECT_BASE_DELAY_MS,
+      reconnectMaxDelayMs = RECONNECT_MAX_DELAY_MS,
+      authTimeoutMs = AUTH_TIMEOUT_MS,
+      metadata = {},
+      credential = null,
+    } = options;
 
     if (!url) throw new Error('url is required');
 
+    // Normalize timing knobs: non-finite values fall back to the defaults,
+    // non-positive values are clamped to 1ms so timers fire and reconnect
+    // backoff never degenerates into a busy loop.
+    const positiveMs = (v, fallback) =>
+      Number.isFinite(v) ? Math.max(1, v) : fallback;
+
     this.#urls = [url, ...failoverUrls];
     this.#autoReconnect = autoReconnect;
-    this.#defaultTimeout = timeout;
+    this.#defaultTimeout = positiveMs(timeout, DEFAULT_TIMEOUT_MS);
+    this.#heartbeatIntervalMs = positiveMs(heartbeatIntervalMs, HEARTBEAT_INTERVAL_MS);
+    this.#idleTimeoutMs = positiveMs(idleTimeoutMs, IDLE_TIMEOUT_MS);
+    this.#reconnectBaseDelayMs = positiveMs(reconnectBaseDelayMs, RECONNECT_BASE_DELAY_MS);
+    this.#reconnectMaxDelayMs = positiveMs(reconnectMaxDelayMs, RECONNECT_MAX_DELAY_MS);
+    this.#authTimeoutMs = positiveMs(authTimeoutMs, AUTH_TIMEOUT_MS);
     this.#metadata = metadata;
     this.#useEcdh = useEcdh;
     this.#credential = credential;
@@ -338,6 +398,11 @@ export class WscallClient {
         useEcdh: config.useEcdh,
         autoReconnect: config.autoReconnect,
         timeout: config.timeout,
+        heartbeatIntervalMs: config.heartbeatIntervalMs,
+        idleTimeoutMs: config.idleTimeoutMs,
+        reconnectBaseDelayMs: config.reconnectBaseDelayMs,
+        reconnectMaxDelayMs: config.reconnectMaxDelayMs,
+        authTimeoutMs: config.authTimeoutMs,
         metadata: config.metadata,
         credential: config.credential,
       };
@@ -614,7 +679,7 @@ export class WscallClient {
           authPending = false;
           reject(new ClientError('Auth handshake timed out', 'AUTH_TIMEOUT'));
           try { ws.close(); } catch { /* ignore */ }
-        }, AUTH_TIMEOUT_MS);
+        }, this.#authTimeoutMs);
         if (authTimer.unref) authTimer.unref();
         this.#codec
           .encode(buildAuthRequest(this.#credential))
@@ -807,11 +872,14 @@ export class WscallClient {
 
   #reconnectDelay(attempt) {
     const exp = Math.min(Math.max(attempt, 1) - 1, 6);
-    return Math.min(RECONNECT_BASE_DELAY_MS * (1 << exp), RECONNECT_MAX_DELAY_MS);
+    return Math.min(
+      this.#reconnectBaseDelayMs * (1 << exp),
+      this.#reconnectMaxDelayMs,
+    );
   }
 
   #reconnectJitter() {
-    return Math.random() * (RECONNECT_BASE_DELAY_MS / 2);
+    return Math.random() * (this.#reconnectBaseDelayMs / 2);
   }
 
   // ─── Internal: Heartbeat & Idle ─────────────────────────────────────────────
@@ -829,7 +897,7 @@ export class WscallClient {
           // For browser, we rely on the idle timeout mechanism.
         }
       } catch { /* connection may have closed */ }
-    }, HEARTBEAT_INTERVAL_MS);
+    }, this.#heartbeatIntervalMs);
 
     if (this.#heartbeatTimer.unref) this.#heartbeatTimer.unref();
   }
@@ -843,7 +911,7 @@ export class WscallClient {
           try { this.#ws.close(4000, 'idle timeout'); } catch { /* ignore */ }
         }
       }
-    }, IDLE_TIMEOUT_MS);
+    }, this.#idleTimeoutMs);
 
     if (this.#idleTimer.unref) this.#idleTimer.unref();
   }
