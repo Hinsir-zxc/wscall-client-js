@@ -1,19 +1,27 @@
 {
   "name": "wscall-client",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "High-performance JavaScript client SDK for the WSCALL WebSocket RPC framework",
   "type": "module",
   "main": "./src/index.js",
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./browser": "./dist/wscall-client.browser.js",
+    "./browser/min": "./dist/wscall-client.browser.min.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "src/",
+    "dist/",
     "LICENSE"
   ],
   "scripts": {
     "demo": "node demo/demo.js",
-    "test": "node --test test/"
+    "test": "npm run build && node --test",
+    "prepublishOnly": "npm test",
+    "build": "npm run build:browser && npm run build:browser:min",
+    "build:browser": "esbuild src/index.js --bundle --format=iife --global-name=WscallClient --platform=browser --external:ws --target=es2020 --outfile=dist/wscall-client.browser.js",
+    "build:browser:min": "esbuild src/index.js --bundle --format=iife --global-name=WscallClient --platform=browser --external:ws --target=es2020 --minify --outfile=dist/wscall-client.browser.min.js"
   },
   "keywords": [
     "websocket",
@@ -53,6 +61,7 @@
     }
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "ws": "^8.21.1"
   }
 }

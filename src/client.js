@@ -4,7 +4,9 @@
  * Features:
  * - Binary frame protocol with optional ChaCha20/AES-256-GCM encryption
  * - Automatic reconnection with exponential backoff + jitter
- * - Heartbeat keep-alive (ping/pong)
+ * - Heartbeat keep-alive (ping/pong) — control-frame based, so it only runs on
+ *   Node's `ws`; browsers get no `ping()`/`pong`, and there the SDK leaves
+ *   liveness to close/error events and the server's own idle timeout
  * - Concurrent request/response correlation via pending maps
  * - Event subscription with concurrent handler dispatch
  * - Event ACK support
@@ -76,6 +78,18 @@ export class ClientError extends Error {
       errorPayload
     );
   }
+}
+
+/**
+ * 把服务端 AuthResponse 的错误载荷归一成一短句。
+ * 保留真因才能区分“令牌过期”与“会话已销”——上层须要知道是否该停止重连，
+ * 运维也需要从界面上一眼看出原因。
+ */
+function authRejectMessage(errorPayload) {
+  const text = typeof errorPayload === 'string'
+    ? errorPayload
+    : (errorPayload?.message || errorPayload?.code || '');
+  return text || 'authentication rejected';
 }
 
 // ─── Pending Request Tracker ──────────────────────────────────────────────────
@@ -176,10 +190,14 @@ export class WscallClientConfig {
    * exceed the 10s default; raise this or pass a per-call `options.timeout`. */
   timeout = DEFAULT_TIMEOUT_MS;
   /** @type {number} Keep-alive ping interval (ms). Must stay well below
-   * `idleTimeoutMs` and the server's idle timeout. */
+   * `idleTimeoutMs` and the server's idle timeout. Only applied when the
+   * runtime WebSocket can send control-frame pings (Node's `ws`); browsers
+   * expose neither `ping()` nor `pong` events, so both timers are skipped
+   * there — see the class internals. */
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS;
   /** @type {number} Drop the connection when no inbound frame arrives within
-   * this window (ms). */
+   * this window (ms). Inbound idle detection needs pong to refresh the timer,
+   * so it only runs where control-frame ping is available (Node's `ws`). */
   idleTimeoutMs = IDLE_TIMEOUT_MS;
   /** @type {number} Reconnect exponential backoff base delay (ms) */
   reconnectBaseDelayMs = RECONNECT_BASE_DELAY_MS;
@@ -287,6 +305,16 @@ export class WscallClient {
   #generation = 0;
   #reconnectAttempt = 0;
   #reconnectTimer = null;
+  /**
+   * 服务端在认证握手上明确拒绝过本连接的凭证，值为服务端给出的拒绝原因
+   * （falsy 表示未被拒绝）。
+   * 凭证不会自己变合法，继续重连只会把服务端刷成一堆失败握手（之前
+   * 重连调度被重复注册，配合认证失败会指数级放大成日志风暴），因此
+   * 置位后自动重连停止，直到调用方显式 connect() 或重建客户端。
+   * 保留原因文本是为了让断开事件能告诉上层“令牌已过期”而不是只剩
+   * 一句毫无信息量的 connection closed。
+   */
+  #authRejected = false;
   #heartbeatTimer = null;
   #idleTimer = null;
 
@@ -315,7 +343,8 @@ export class WscallClient {
    * @param {boolean} [options.autoReconnect=true] - Auto reconnect on disconnect
    * @param {number} [options.timeout=10000] - Default request timeout (ms)
    * @param {number} [options.heartbeatIntervalMs=15000] - Keep-alive ping interval (ms)
-   * @param {number} [options.idleTimeoutMs=45000] - Inbound idle timeout (ms)
+   * @param {number} [options.idleTimeoutMs=45000] - Inbound idle timeout (ms);
+   *   both are no-ops in browsers, where control-frame ping is unavailable
    * @param {number} [options.reconnectBaseDelayMs=3000] - Reconnect backoff base delay (ms)
    * @param {number} [options.reconnectMaxDelayMs=30000] - Reconnect backoff upper bound (ms)
    * @param {number} [options.authTimeoutMs=10000] - Auth handshake timeout (ms)
@@ -410,7 +439,16 @@ export class WscallClient {
       options = { url, ...config };
     }
     const client = new WscallClient(options);
-    await client.connect();
+    try {
+      await client.connect();
+    } catch (err) {
+      // 首次连接失败时调用方拿不到 client（promise 直接 reject），也就无法
+      // close 掉它内部已经排好的重连链。不收尾就会留下谁也停不下来的
+      // 重连僵尸，它会一直制造握手。把“要不要继续重试”的决定权交回
+      // 调用方：需要后台重试的场景请自己 new WscallClient() 再 connect()。
+      client.close();
+      throw err;
+    }
     return client;
   }
 
@@ -444,6 +482,9 @@ export class WscallClient {
   connect() {
     if (this.#connected) return Promise.resolve();
     this.#shutdown = false;
+    // 调用方主动重连意味着凭证可能已经更新（例如页面重新登录），
+    // 因此清掉上一次认证拒绝留下的终止标记。
+    this.#authRejected = false;
     return this.#establishConnection();
   }
 
@@ -650,6 +691,8 @@ export class WscallClient {
       const completeConnection = () => {
         this.#connected = true;
         this.#reconnectAttempt = 0;
+        // 连上就说明当前凭证可用，之前若有拒绝记录应当失效。
+        this.#authRejected = false;
         this.#startHeartbeat();
         this.#resetIdleTimer();
         this.#emitConnected();
@@ -786,6 +829,9 @@ export class WscallClient {
               if (body.o) {
                 completeConnection();
               } else {
+                // 服务端明确回绝凭证：终止自动重连，先置标记再关 socket，
+                // 这样紧随其后的 onClose → #handleDisconnect 能看到它。
+                this.#authRejected = authRejectMessage(body.er);
                 reject(ClientError.authFailed(body.er));
                 try { ws.close(); } catch { /* ignore */ }
               }
@@ -822,9 +868,16 @@ export class WscallClient {
   #handleDisconnect(reason, willReconnect) {
     if (!this.#connected && !this.#ws) return;
 
+    // 客户端自己判死（idle）时 socket 还是 OPEN 的：#ws 一置 null 就再没人去关它，
+    // 旧连接会一直挂着（本端不会发现对端已死），而 client 已经指向新连接。
+    const stale = this.#ws;
     this.#connected = false;
     this.#ws = null;
     this.#clearTimers();
+    // 已关的 socket（onClose 路径）重复 close 是 no-op，不用分支判断。
+    if (stale) {
+      try { stale.close(); } catch { /* already gone */ }
+    }
 
     // Drain pending requests
     const error = ClientError.connectionClosed(reason);
@@ -832,11 +885,17 @@ export class WscallClient {
     this.#pendingEvent.drainAll(error);
 
     // Notify disconnect handlers
-    const shouldReconnect = willReconnect && !this.#shutdown && this.#autoReconnect;
+    // 认证被拒绝时不再重连：凭证问题靠重试解决不了，交给上层重新登录。
+    const shouldReconnect =
+      willReconnect && !this.#shutdown && this.#autoReconnect && !this.#authRejected;
     const event = {
       url: this.#currentUrl,
       reason,
       willReconnect: shouldReconnect,
+      // 终止原因单独透出，页面据此提示“登录已失效”而不是“网络抖动”。
+      terminal: Boolean(this.#authRejected),
+      // 仅 terminal 为真时有值：服务端 AuthResponse 里的拒绝原因。
+      authMessage: this.#authRejected || null,
       retryAfter: shouldReconnect ? this.#reconnectDelay(1) : null,
     };
     for (const handler of this.#disconnectedHandlers) {
@@ -850,6 +909,13 @@ export class WscallClient {
   }
 
   #scheduleReconnect() {
+    // 单一调度源：连接失败可能同时从 onClose（走 #handleDisconnect）和
+    // #establishConnection() 的 reject 两条路径到达这里。早先没有这层守卫，
+    // 一次失败会排下两个定时器，重试链每轮翻倍，几分钟内就能把服务端
+    // 刷成成百上千次失败握手。已有待触发的定时器时直接返回。
+    if (this.#reconnectTimer) return;
+    if (this.#shutdown || !this.#autoReconnect || this.#authRejected) return;
+
     this.#reconnectAttempt++;
     const delay = this.#reconnectDelay(this.#reconnectAttempt) + this.#reconnectJitter();
 
@@ -859,10 +925,10 @@ export class WscallClient {
       try {
         await this.#establishConnection();
       } catch {
-        // Will be retried via handleDisconnect -> scheduleReconnect
-        if (!this.#shutdown && this.#autoReconnect) {
-          this.#scheduleReconnect();
-        }
+        // 失败通常已经由 onClose → #handleDisconnect 排好下一次重连；
+        // 这里兜的是“连 socket 都没建立起来”（所有 URL 都不可达）那类
+        // 不会触发 close 事件的分支。#scheduleReconnect 自带幂等守卫。
+        this.#scheduleReconnect();
       }
     }, delay);
 
@@ -884,18 +950,28 @@ export class WscallClient {
 
   // ─── Internal: Heartbeat & Idle ─────────────────────────────────────────────
 
+  /**
+   * 当前运行环境的 WebSocket 能不能发控制帧 ping。
+   *
+   * Node 的 `ws` 能；浏览器原生 `WebSocket` 不能——规范既没提供 `ping()`，
+   * 也不派发 `pong` 事件（控制帧由内核自动应答，JS 层看不到）。下面两处
+   * 计时器都必须先问过这个判断，否则就是“拿一个发不出去的心跳当保活手段”。
+   */
+  #canPingControlFrame() {
+    return typeof this.#ws?.ping === 'function';
+  }
+
   #startHeartbeat() {
     this.#clearTimers();
+    if (!this.#canPingControlFrame()) {
+      // 浏览器：没有可用的保活手段，也就不起心跳定时器（同时也不起
+      // idle 计时，见 #resetIdleTimer）。服务端自己的心跳仍会到达。
+      return;
+    }
     this.#heartbeatTimer = setInterval(() => {
       if (!this.#connected || !this.#ws) return;
       try {
-        if (this.#ws.ping) {
-          this.#ws.ping(); // Node.js ws
-        } else {
-          // Browser: send a lightweight protocol-level ping isn't possible,
-          // but the server will handle WebSocket protocol pings.
-          // For browser, we rely on the idle timeout mechanism.
-        }
+        this.#ws.ping(); // Node.js ws
       } catch { /* connection may have closed */ }
     }, this.#heartbeatIntervalMs);
 
@@ -903,14 +979,25 @@ export class WscallClient {
   }
 
   #resetIdleTimer() {
+    // “静默足够久就判死”只在能发控制帧、能收到 pong 的环境里成立。浏览器里
+    // 这个计时器只会被入站业务帧刷新（服务端发的 WS ping 不会变成 message 事件），
+    // 于是任何比 idleTimeoutMs 更长的业务静默期都会被误判成死连接：聊天页表现为
+    // “每 45 秒（标签页在后台时被 timer 节流成 1~3 分钟）自己断开重连一次”。
+    // 浏览器里连接的死活交给 close/error 事件、call() 的请求超时，以及服务端的
+    // idle 判定（服务端写 ping 失败或长时间读不到东西会主动关连接，客户端随后
+    // 收到 close 并走重连）。
+    if (!this.#canPingControlFrame()) return;
+
     if (this.#idleTimer) clearTimeout(this.#idleTimer);
     this.#idleTimer = setTimeout(() => {
-      if (this.#connected) {
-        this.#handleDisconnect('idle timeout', true);
-        if (this.#ws) {
-          try { this.#ws.close(4000, 'idle timeout'); } catch { /* ignore */ }
-        }
+      if (!this.#connected) return;
+      // 先用 4000 这个自定义码关掉，让对端和抓包都能看出是“客户端判死”；
+      // #handleDisconnect 里那道兜底 close 是幂等的。
+      const dying = this.#ws;
+      if (dying) {
+        try { dying.close(4000, 'idle timeout'); } catch { /* ignore */ }
       }
+      this.#handleDisconnect('idle timeout', true);
     }, this.#idleTimeoutMs);
 
     if (this.#idleTimer.unref) this.#idleTimer.unref();

@@ -1,4 +1,6 @@
 node_modules/
+# 浏览器构建产物（npm run build）；下游项目自行 vendor 需要的副本。
+dist/
 npm-debug.log*
 .DS_Store
 *.log
