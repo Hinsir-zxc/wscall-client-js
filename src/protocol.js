@@ -482,25 +482,45 @@ export function attachmentRef(id) {
 // ─── ECDH Key Agreement ──────────────────────────────────────────────────────
 
 /**
- * Lazy-loads the X25519 module from @noble/curves.
- * Keeps the import optional so projects that only use PSK don't pay the cost.
+ * Lazily-loads the X25519 implementation.
+ *
+ * Resolution order:
+ *  1. An explicitly injected implementation (via `initX25519()`); the browser
+ *     bundle uses this path so no dynamic import is ever triggered.
+ *  2. A cached module-level reference from a previous dynamic import.
+ *  3. Dynamic import of `@noble/curves/ed25519.js` (Node.js fallback).
+ *     Note: the `@noble/curves` root barrel throws on import by design,
+ *     so only the submodule is used here.
  */
+let _injectedX25519 = null;
 let _x25519 = null;
+
+/**
+ * Inject the X25519 implementation explicitly.
+ *
+ * The browser bundle calls this at startup with a slim implementation sourced
+ * from `@noble/curves/abstract/montgomery.js`, bypassing the full ed25519 module
+ * (which also pulls in SHA-512, Ristretto255, and hash-to-curve — none of which
+ * are needed for ECDH). Calling this is optional in Node.js: the SDK falls back
+ * to a dynamic import automatically.
+ *
+ * @param {{ getSharedSecret: Function, getPublicKey: Function, utils: { randomPrivateKey: Function } }} impl
+ */
+export function initX25519(impl) {
+  _injectedX25519 = impl;
+}
+
 async function getX25519() {
+  if (_injectedX25519) return _injectedX25519;
   if (!_x25519) {
     let mod;
     try {
-      // In @noble/curves v1.x, x25519 is re-exported from the main entry.
-      mod = await import('@noble/curves');
-    } catch {
-      try {
-        // Fallback: import from the ed25519 submodule directly.
-        mod = await import('@noble/curves/ed25519.js');
-      } catch {
-        throw new ProtocolError(
-          'ECDH requires @noble/curves. Install it: npm i @noble/curves'
-        );
-      }
+      // Import the submodule directly; the root barrel throws by design.
+      mod = await import('@noble/curves/ed25519.js');
+    } catch (err) {
+      throw new ProtocolError(
+        `ECDH requires @noble/curves. Install it: npm i @noble/curves (${err.message})`
+      );
     }
     if (!mod.x25519) {
       throw new ProtocolError(

@@ -47,6 +47,7 @@ export {
   createBytesAttachment,
   attachmentRef,
   initCiphers,
+  initX25519,
   generateEcdhKeypair,
   parsePeerPublic,
   deriveEcdhSessionKey,
